@@ -1,0 +1,28 @@
+name: test-build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DOTNET_NOLOGO: 'true'
+      DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build Core
+        run: dotnet build src/SCSKiller.Core/SCSKiller.Core.csproj -c Release
+
+      - name: Build CLI
+        run: dotnet build src/SCSKiller.Cli/SCSKiller.Cli.csproj -c Release
+
+      - name: Test CLI scan
+        run: |
+          ./src/SCSKiller.Cli/bin/Release/net10.0/scskiller --version
