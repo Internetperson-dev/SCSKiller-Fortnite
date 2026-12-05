@@ -15,7 +15,7 @@ permissions:
 jobs:
   build:
     # Use GitHub-hosted windows-2025 for Windows build; Linux/macOS jobs run on their own runners
-    runs-on: windows-2025
+    runs-on: windows-latest
     timeout-minutes: 90
     env:
       DOTNET_NOLOGO: 'true'
