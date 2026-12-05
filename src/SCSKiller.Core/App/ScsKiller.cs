@@ -7013,6 +7013,7 @@ public sealed partial class ScsKiller : IScsKiller
     /// <paramref name="modSkip"/>: <see cref="ModSkip"/>.</summary>
     public static string? RecorderSkip(GameState s, string? modSkip) =>
         s.AnyAntiCheat ? SkipAntiCheat
+        : IsFortnite(s.Game) ? SkipAntiCheat
         : IntelLocalDriver(s.Game) ? SkipIntelDriver
         : RecorderCrashes(s.Game) ? SkipCrashes
         : s.ShaderModBlocks ? SkipShaderMod

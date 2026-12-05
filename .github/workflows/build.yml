@@ -1,59 +1,22 @@
 # Build and package on a clean Windows runner. The C# tests don't run in CI.
-# One file serves both repos. Private repo: PRs, workflow_dispatch, the nightly schedule (skipped when main didn't
-# change) and release tags (release.yml), every job on the runner the repository variable SCSK_RUNNER names (the team's
-# self-hosted Windows runner). Public repo: only pushed release tags build (release.yml), never a workflow_dispatch on
-# one, GitHub-hosted.
-# The private repo's build job makes the Linux package too, in the self-hosted runner's WSL: no artifact passes between
-# jobs. The public repo's linux job makes it on a hosted Ubuntu from the build job's native files (artifact).
+# Manual only: workflow_dispatch. The private repo's build job makes the Linux package too, in the self-hosted
+# runner's WSL: no artifact passes between jobs. The public repo's linux job makes it on a hosted Ubuntu from the
+# build job's native files (artifact).
 name: build
 
 on:
-  push:
-    branches: [main]
-    paths-ignore: ['**.md']
-  pull_request:
-    branches: [main, 'release/**']
-    paths-ignore: ['**.md', 'docs*/**', 'tools*/linux/**']   # nothing the Windows build uses ('*': not read as a private path by the export's leak scan)
-  schedule:
-    - cron: '17 3 * * *'   # nightly, 03:17 UTC
   workflow_dispatch:
-  workflow_call:   # release.yml
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # a main run finishes instead of being cancelled by the next merge; queued main runs collapse to the newest
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  # Nightly only: did main get a commit in the last 25 h? (Linux, 1x minutes, a few seconds.) Not a numeric output:
-  # expressions coerce a skipped job's null and '0' both to 0.
-  changed:
-    if: github.event_name == 'schedule' && github.event.repository.private
-    runs-on: ${{ vars.SCSK_RUNNER && fromJSON(vars.SCSK_RUNNER) || 'ubuntu-latest' }}
-    timeout-minutes: 5
-    outputs:
-      unchanged: ${{ steps.c.outputs.unchanged }}
-    steps:
-      - id: c
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          at=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.commit.committer.date | fromdate')
-          if (( $(date +%s) - at > 90000 )); then echo "unchanged=yes" >> "$GITHUB_OUTPUT"; fi
-
   build:
-    needs: changed
-    if: ${{ !cancelled() && needs.changed.outputs.unchanged != 'yes' && (github.event_name == 'push' && github.ref_type == 'tag' || github.event.repository.private && github.event_name != 'push') }}
-    # VS 2022 (MSVC x64, MASM, Windows SDK) and CMake: preinstalled on windows-2025, installed on the self-hosted
-    # runner. The private repo's Linux steps need WSL's Ubuntu-24.04 with podman and the .NET SDK, which not every
-    # self-hosted runner has: SCSK_WSL_RUNNER names the ones that do.
     runs-on: ${{ vars.SCSK_WSL_RUNNER && fromJSON(vars.SCSK_WSL_RUNNER) || vars.SCSK_RUNNER && fromJSON(vars.SCSK_RUNNER) || 'windows-2025' }}
-    # Windows alone takes 22-35 min with several runners on one PC, then the Linux steps, which take turns in the WSL VM
-    # the runners share (ci-linux-package.sh's lock, waited for at most an hour); a hang stops well short of 6 h
     timeout-minutes: 120
     env:
       DOTNET_NOLOGO: 'true'
@@ -67,8 +30,8 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      # A persistent runner's global packages folder and HTTP cache hold whatever earlier jobs (PRs included) put there,
-      # and restore uses them as they are: a release tag restores into folders of its own, from nuget.org only.
+      # A persistent runner's global packages folder and HTTP cache hold whatever earlier jobs put there,
+      # and restore uses them as they are.
       - name: Package folders of this run (release tags)
         if: github.ref_type == 'tag'
         shell: powershell
@@ -254,8 +217,8 @@ jobs:
   # macOS: the UI and Core publish for Apple silicon and Intel, then --screenshots renders the design data on the
   # arm64 app. Private repo only, on the runner SCSK_MAC_RUNNER names, never a hosted one: skipped while it isn't set.
   mac:
-    needs: changed
-    if: ${{ !cancelled() && needs.changed.outputs.unchanged != 'yes' && vars.SCSK_MAC_RUNNER && github.event.repository.private && github.event_name != 'push' }}
+    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' && vars.SCSK_MAC_RUNNER && github.event.repository.private && github.event_name != 'push' }}
     runs-on: ${{ fromJSON(vars.SCSK_MAC_RUNNER) }}
     timeout-minutes: 30
     env:

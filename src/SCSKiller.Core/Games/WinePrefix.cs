@@ -127,14 +127,28 @@ static class WineReg
 public sealed record LauncherPrefix(string Launcher, string Prefix, string Bin, bool Proton, string? CacheHome, IReadOnlyList<(string Name, string Value)>? Env = null,
     bool Umu = true, string? Args = null)
 {
-    /// <summary>A game Heroic, Lutris or Faugus lists, or one added by hand: Linux's alone, where epic: and gog: ids are Heroic's.</summary>
-    public static bool Is(Game g) => OperatingSystem.IsLinux() && (g.Store == Store.Manual || HeroicSource.RunnerOf(g.Id) != null || LutrisSource.Is(g.Id) || FaugusSource.Is(g.Id));
+    /// <summary>A game Heroic, Lutris, Faugus or the Linux Epic Games Launcher (EGL) runs, or one added by hand.</summary>
+    public static bool Is(Game g) => OperatingSystem.IsLinux() && (g.Store == Store.Manual || HeroicSource.RunnerOf(g.Id) != null || LutrisSource.Is(g.Id) || FaugusSource.Is(g.Id) || EpicSource.Is(g));
 
     /// <summary>The prefix the game's launcher runs it in, read now; null with the reason when it can't be told.</summary>
     public static LauncherPrefix? Of(Game g, out string? why)
     {
-        if (Is(g)) return g.Store == Store.Manual ? Added(g, out why) : HeroicSource.RunnerOf(g.Id) != null ? HeroicSource.PrefixOf(g, out why)
-            : FaugusSource.Is(g.Id) ? FaugusSource.PrefixOf(g, out why) : LutrisSource.PrefixOf(g, out why);
+        if (Is(g))
+        {
+            if (g.Store == Store.Manual) return Added(g, out why);
+            if (HeroicSource.RunnerOf(g.Id) != null)
+            {
+                var heroic = HeroicSource.PrefixOf(g, out why);
+                if (heroic != null || g.Id.StartsWith("epic:", StringComparison.Ordinal) == false) return heroic;
+                // Native Epic Games Launcher (EGL) installs use compatdata but aren't in Heroic.
+                var egl = EpicSource.PrefixOf(g, out var eglWhy);
+                if (egl != null) { why = null; return egl; }
+                if (eglWhy != null) why = eglWhy;
+                return null;
+            }
+            return FaugusSource.Is(g.Id) ? FaugusSource.PrefixOf(g, out why) : LutrisSource.PrefixOf(g, out why);
+        }
+        if (OperatingSystem.IsLinux() && g.Store == Store.Epic) return EpicSource.PrefixOf(g, out why);
         why = "it isn't a game of Heroic, Lutris or Faugus";
         return null;
     }

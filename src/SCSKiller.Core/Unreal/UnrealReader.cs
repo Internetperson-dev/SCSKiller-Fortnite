@@ -75,10 +75,18 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
             using (var check = new KeyCheck(paks, s.Encrypted, eg)) key = keys.Get(game, check.Opens, out keyNote);
             if (key.Count > 0) s = Survey(paks, eg, project, key);
         }
-        if (newer == null && s.Registry > 24) newer = PastNewest; // FAssetRegistryVersion past 5.8's (24)
+        var future = false;
+        if (newer == null && s.Registry > 24) { newer = PastNewest; future = true; } // FAssetRegistryVersion past 5.8's (24); UE6 keeps UE5 shader format
         if (newer == null && fork == null && upTo > baseGame) baseGame = Refine(baseGame, upTo, s.Registry, s.LibraryToc, paks, key, game.ExePath, ref guessed);
         else if (newer == null && fork == null && baseGame == EGame.GAME_UE5_5 && HasVerseCells(paks, key)) baseGame = EGame.GAME_UE5_6;
         if (newer == null && fork == null && RegistryEngine(s.Registry) is { } r && r != baseGame) guessed = true; // the registry names another version
+        // UE6 currently uses the UE5 renderer/shader format; try the newest supported UE5 reader instead of refusing.
+        if (future)
+        {
+            baseGame = Newest;
+            guessed = true;
+            newer = null;
+        }
         ReleaseMemory();
         var encrypted = newer == null && key.Count == 0 && s.Libraries.Count == 0 && s.Encrypted.Count > 0;
         var keyMissing = newer == null && !encrypted && key.Count == 0 && s.Locked;
@@ -89,7 +97,7 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
             : platforms.Count == 0 ? "no shaders found (no shader library, no readable global shader cache)"
             : !platforms.Any(p => p.StartsWith("PCD3D_")) ? $"no D3D shaders ({string.Join(", ", platforms)})"
             : null;
-        var version = newer ?? VersionOf(baseGame);
+        var version = newer ?? (future ? "UE6 (UE5 shader format)" : VersionOf(baseGame));
         var menu = UnrealRhi.LaunchMenu(game);
         var (userDir, launch) = (UnrealRhi.UserDir(game, project), UnrealRhi.LaunchOptions(game));
         var (api, why) = UnrealRhi.Resolve(version.StartsWith('4') ? 4 : 5, platforms, s.Configs, project, userDir, launch, out var apiGuessed, menu.Entries, menu.Default, fork?.ToString(),
@@ -101,11 +109,13 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         var gdk = UnrealRhi.IsWinGdk(game.ExePath);
         var amConfigs = UnrealRhi.WithLoose(s.Configs, Root(paks), project, gdk);
         var amLaunch = menu.Default is { } entry ? $"{launch} {entry}" : launch;
+        var note = !encrypted && s.Encrypted.Count > 0 ? ScsKiller.ArchivesOpenNote(closed - s.Encrypted.Count, closed) : null;   // a rule may name the game (RuleMatch.Games), any build
+        if (future) note = (note == null ? "" : note + " ") + "UE6 build detected; using UE5 shader reader (UE6 uses UE5 renderer/shader format).";
         return new EngineInfo("Unreal", version, fork?.ToString(), api, encrypted, unsupported, rtOff || UnrealRhi.RtPipelinesOff(s.Configs, project), rtOff,
             UnrealRhi.AftermathShaderDebug(amConfigs, project, amLaunch, userDir, gdk), guessed, apiGuessed,
             MaxAnisotropy: UnrealRhi.MaxAnisotropy(version.StartsWith('4') ? 4 : 5, s.Configs, project, userDir, launch),
             AftermathOff: UnrealRhi.AftermathOff(amConfigs, project, amLaunch, userDir, gdk), KeyMissing: keyMissing, KeyOptional: keyOptional, Game: game.Id, FeatureLevel: level,
-            Note: !encrypted && s.Encrypted.Count > 0 ? ScsKiller.ArchivesOpenNote(closed - s.Encrypted.Count, closed) : null);   // a rule may name the game (RuleMatch.Games), any build
+            Note: note);
     }
 
     /// <summary>The engine loads Aftermath from Engine\Binaries\ThirdParty\NVIDIA\NVaftermath (some games in a version folder below it).</summary>

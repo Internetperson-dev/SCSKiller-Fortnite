@@ -5,22 +5,29 @@
 # certificate in CI, ever), runs vpk pack for Windows, signs both feeds with the offline key and publishes. Nothing
 # here publishes, and nothing here signs: the Linux feed goes into the draft unsigned.
 #
+# Manual only: workflow_dispatch with version input (e.g. v1.5.0).
 # Channel by repo: the private repo releases beta/alpha tags (with '-', v1.5.0-beta.1), the public repo stable
 # tags (v1.5.0). server-v* tags are not v* and belong to a separate private Linux workflow (not written yet).
 # -internal tags are built on demand (build.yml workflow_dispatch on the tag) or on a local PC: no draft.
 name: release
 
 on:
-  push:
-    tags: ['v*', '!v*-internal*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version tag to build (e.g. v1.5.0, v1.5.0-beta.1)'
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   build:
-    if: github.event.repository.private == contains(github.ref_name, '-')
+    if: github.event.repository.private == contains(github.event.inputs.version, '-')
     uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ github.event.inputs.version }}
 
   draft:
     needs: build
@@ -62,7 +69,7 @@ jobs:
 
       - name: Release notes from CHANGELOG.md
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ github.event.inputs.version }}
         run: |
           v="${TAG#v}"
           [ -f CHANGELOG.md ] || { echo "::error::no CHANGELOG.md"; exit 1; }
@@ -73,7 +80,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ github.event.inputs.version }}
         run: |
           pre=(); [[ "$TAG" == *-* ]] && pre=(--prerelease)
           gh release create "$TAG" SCSKiller.zip SHA256SUMS-unsigned.txt release-linux/* --draft --verify-tag "${pre[@]}" \

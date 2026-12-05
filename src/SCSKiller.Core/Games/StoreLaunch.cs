@@ -42,6 +42,11 @@ public static class StoreLaunch
             return new ProcessStartInfo("xdg-open", [$"heroic://launch?appName={Uri.EscapeDataString(id)}&runner={HeroicSource.RunnerName(runner)}"]);
         if (OperatingSystem.IsLinux() && LutrisSource.Is(g.Id)) return new ProcessStartInfo("xdg-open", [$"lutris:rungameid/{id}"]);
         if (OperatingSystem.IsLinux() && FaugusSource.Is(g.Id)) return FaugusSource.Launch(g);
+        if (OperatingSystem.IsLinux() && Prefix(g) == "epic")
+        {
+            var epic = EpicUri(id, epicManifests ?? (OperatingSystem.IsWindows() ? EpicSource.DefaultManifestsDir : ""), epicLauncher, epicLauncher == null && epicManifests == null ? EpicSource.DefaultLauncherDirs() : null);
+            return epic != null ? new ProcessStartInfo("xdg-open", [epic]) : null;
+        }
         if (!OperatingSystem.IsWindows() && Prefix(g) == "steam") return SteamSource.AppId(g.Id) is { } steam ? new ProcessStartInfo("xdg-open", [$"steam://rungameid/{steam}"]) : null;
         var uri = Prefix(g) switch
         {
@@ -65,17 +70,18 @@ public static class StoreLaunch
     static string Prefix(Game g) => g.Id[..Math.Max(0, g.Id.IndexOf(':'))];
 
     /// <summary>The launcher's triple from its install list or the game's classic manifest: &lt;CatalogNamespace&gt;:&lt;CatalogItemId&gt;:&lt;AppName&gt;.</summary>
-    static string? EpicUri(string appName, string manifests, string? launcher)
+    static string? EpicUri(string appName, string manifests, string? launcher, IEnumerable<string>? launcherDirs = null)
     {
         static string Uri3(string ns, string catalog, string app) =>
             $"com.epicgames.launcher://apps/{Uri.EscapeDataString(ns)}%3A{Uri.EscapeDataString(catalog)}%3A{Uri.EscapeDataString(app)}?action=launch&silent=true";
-        try
-        {
-            if (EpicSource.Installs(launcher).FirstOrDefault(i => i.App == appName && i.Namespace != "" && i.ItemId != "") is { } install)
-                return Uri3(install.Namespace, install.ItemId, appName);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        if (!Directory.Exists(manifests)) return null;
+        foreach (var ld in launcherDirs ?? (launcher != null ? [launcher] : []))
+            try
+            {
+                if (EpicSource.Installs(ld).FirstOrDefault(i => i.App == appName && i.Namespace != "" && i.ItemId != "") is { } install)
+                    return Uri3(install.Namespace, install.ItemId, appName);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        if (string.IsNullOrEmpty(manifests) || !Directory.Exists(manifests)) return null;
         foreach (var item in Directory.EnumerateFiles(manifests, "*.item"))
         {
             try

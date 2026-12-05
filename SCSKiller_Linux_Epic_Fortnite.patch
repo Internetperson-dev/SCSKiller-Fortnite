@@ -1,0 +1,310 @@
+diff --git a/src/SCSKiller.Core/App/ScsKiller.Linux.cs b/src/SCSKiller.Core/App/ScsKiller.Linux.cs
+index a974156..d81fecf 100644
+--- a/src/SCSKiller.Core/App/ScsKiller.Linux.cs
++++ b/src/SCSKiller.Core/App/ScsKiller.Linux.cs
+@@ -25,7 +25,7 @@ public sealed partial class ScsKiller
+             ? FlatpakGrant.CantGrant(grant) == null ? vulkan ? FlatpakVulkanSkipLine(a.Launcher) : FlatpakSkipLine(a.Launcher)
+                 : vulkan ? FlatpakVulkanManualLine(grant, a.App, a.Launcher) : FlatpakManualLine(grant, a.App, a.Launcher) : null;
+         // macOS: no game until its stores and a compile there exist
+-        var k = new ScsKiller(OperatingSystem.IsMacOS() ? [] : [new SteamSource(steam), new SteamShortcutSource(steam), .. HeroicSource.Runners.Select(r => new HeroicSource(r, steamRoot: steam)), new LutrisSource(steamRoot: steam), new FaugusSource(steamRoot: steam), new ManualSource(new AppStore(AppStore.DefaultDir))],
++        var k = new ScsKiller(OperatingSystem.IsMacOS() ? [] : [new SteamSource(steam), new EpicSource(), new SteamShortcutSource(steam), .. HeroicSource.Runners.Select(r => new HeroicSource(r, steamRoot: steam)), new LutrisSource(steamRoot: steam), new FaugusSource(steamRoot: steam), new ManualSource(new AppStore(AppStore.DefaultDir))],
+             vendor, DefaultReaders(), new Planner(Path.Combine(AppStore.DefaultDir, "packs"), SharedPackDir(AppStore.DefaultDir, vendor.Vendor)), new Warmer(vendor) { SteamRoot = steam },
+             AppStore.DefaultDir, NativeTools.Find("d3d12.dll"), only) { Adapters = GpuBackends.Adapters, AgsDll = NativeTools.Find("scskiller_ags.dll"), SteamRoot = steam };
+         k.RedetectGpu();   // DriverId from Vulkan before anything compares it
+diff --git a/src/SCSKiller.Core/App/ScsKiller.cs b/src/SCSKiller.Core/App/ScsKiller.cs
+index 569ca9b..b92a5aa 100644
+--- a/src/SCSKiller.Core/App/ScsKiller.cs
++++ b/src/SCSKiller.Core/App/ScsKiller.cs
+@@ -7013,6 +7013,7 @@ public sealed partial class ScsKiller : IScsKiller
+     /// <paramref name="modSkip"/>: <see cref="ModSkip"/>.</summary>
+     public static string? RecorderSkip(GameState s, string? modSkip) =>
+         s.AnyAntiCheat ? SkipAntiCheat
++        : IsFortnite(s.Game) ? SkipAntiCheat
+         : IntelLocalDriver(s.Game) ? SkipIntelDriver
+         : RecorderCrashes(s.Game) ? SkipCrashes
+         : s.ShaderModBlocks ? SkipShaderMod
+diff --git a/src/SCSKiller.Core/Games/EpicSource.cs b/src/SCSKiller.Core/Games/EpicSource.cs
+index dd495f3..ecb5293 100644
+--- a/src/SCSKiller.Core/Games/EpicSource.cs
++++ b/src/SCSKiller.Core/Games/EpicSource.cs
+@@ -2,8 +2,8 @@ using System.Text.Json;
+ 
+ namespace SCSKiller.Core.Games;
+ 
+-/// <summary>Installed Epic games from the launcher's %LOCALAPPDATA%\com.epicgames.eglv2\installations.jsonl, then from the
+-/// classic launcher's %ProgramData%\Epic\EpicGamesLauncher\Data\Manifests\*.item.</summary>
++/// <summary>Installed Epic games from the launcher's %LOCALAPPDATA%\com.epicgames.eglv2\installations.jsonl (Windows local, Linux local,
++/// and the Linux Flatpak launcher), then from the classic Windows launcher's %ProgramData%\Epic\EpicGamesLauncher\Data\Manifests\*.item.</summary>
+ public sealed class EpicSource(string? manifestsDir = null, string? launcherDir = null) : IGameSource, ILeavesOut
+ {
+     public Store Store => Store.Epic;
+@@ -13,18 +13,37 @@ public sealed class EpicSource(string? manifestsDir = null, string? launcherDir
+     public static string DefaultManifestsDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+         "Epic", "EpicGamesLauncher", "Data", "Manifests");
+ 
++    // On Linux LocalApplicationData is XDG_DATA_HOME (~/.local/share), which matches the native eglv2 location.
+     public static string DefaultLauncherDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "com.epicgames.eglv2");
+ 
++    /// <summary>The eglv2 data folders to read: the one given, else the platform defaults (native + Flatpak on Linux).</summary>
++    public static IReadOnlyList<string> DefaultLauncherDirs()
++    {
++        if (OperatingSystem.IsWindows()) return [DefaultLauncherDir];
++        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
++        return
++        [
++            Path.Combine(home, ".local", "share", "com.epicgames.eglv2"),
++            Path.Combine(home, ".var", "app", "com.epicgames.launcher", "data", "com.epicgames.eglv2"),
++        ];
++    }
++
++    IEnumerable<string> LauncherDirs() => launcherDir != null ? [launcherDir] : manifestsDir != null ? [] : DefaultLauncherDirs();
++
+     public IReadOnlyList<Game> Discover()
+     {
+         var games = new List<Game>();
+-        var installs = Installs(launcherDir ?? (manifestsDir == null ? DefaultLauncherDir : null));
+-        foreach (var i in installs)
+-            try { if (i.Complete && !i.NotGame && !LeftOut(i.Dir) && GameFiles.FindExe(i.Dir, i.Exe) is { } exe) games.Add(new Game($"epic:{i.App}", i.Title, Store.Epic, i.Dir, exe, i.Version)); }
+-            catch (Exception e) when (e is not OperationCanceledException) { GameFiles.Skip("Epic", $"epic:{i.App}", e); }
+-        var current = installs.Where(i => i.Complete).Select(i => i.App).ToHashSet();   // the launcher leaves the classic one's manifests behind
+-        var dir = manifestsDir ?? DefaultManifestsDir;
+-        if (Directory.Exists(dir))
++        var current = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
++        foreach (var ld in LauncherDirs())
++        {
++            var installs = Installs(ld);
++            foreach (var i in installs)
++                try { if (i.Complete && !i.NotGame && !LeftOut(i.Dir) && GameFiles.FindExe(i.Dir, i.Exe) is { } exe) games.Add(new Game($"epic:{i.App}", i.Title, Store.Epic, i.Dir, exe, i.Version)); }
++                catch (Exception e) when (e is not OperationCanceledException) { GameFiles.Skip("Epic", $"epic:{i.App}", e); }
++            foreach (var a in installs.Where(i => i.Complete).Select(i => i.App)) current.Add(a);   // the launcher leaves the classic one's manifests behind
++        }
++        var dir = manifestsDir ?? (OperatingSystem.IsWindows() ? DefaultManifestsDir : null);
++        if (dir != null && Directory.Exists(dir))
+             foreach (var item in Directory.EnumerateFiles(dir, "*.item"))
+             {
+                 try
+@@ -114,4 +133,96 @@ public sealed class EpicSource(string? manifestsDir = null, string? launcherDir
+     }
+ 
+     static string? Str(JsonElement e, string k) => e.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
++
++    /// <summary>Native Linux Epic Games Launcher (EGL) install, local or Flatpak (not Heroic's Legendary).</summary>
++    public static bool Is(Game g) => OperatingSystem.IsLinux() && g.Store == Store.Epic && HeroicSource.RunnerOf(g.Id) == HeroicSource.Runner.Legendary;
++
++    /// <summary>Where the Linux Epic Games Launcher (local or Flatpak) runs this Epic game, read from its compatdata now.
++    /// Matches by artifact id (game id suffix) in both EGL data roots; prefers a prefix that exists. Null with reason when not found.</summary>
++    public static LauncherPrefix? PrefixOf(Game g, out string? why, string? home = null)
++    {
++        why = null;
++        if (!OperatingSystem.IsLinux() || g.Store != Store.Epic) return null;
++        home ??= Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
++        var app = g.Id.StartsWith("epic:", StringComparison.Ordinal) ? g.Id["epic:".Length..] : g.Id;
++        if (string.IsNullOrEmpty(app)) { why = "Epic game id is missing"; return null; }
++
++        foreach (var (dataRoot, flatpak) in EglDataRoots(home))
++        {
++            var compat = Path.Combine(dataRoot, "compat");
++            var prefix = Path.Combine(compat, "compatdata", app);
++            if (!Directory.Exists(prefix)) continue;
++            // needs a real proton prefix
++            var pfx = Path.Combine(prefix, "pfx");
++            if (!File.Exists(Path.Combine(pfx, "system.reg")) && !Directory.Exists(Path.Combine(pfx, "drive_c")))
++            {
++                why = "its Epic Games Launcher prefix isn't initialized yet: start it once from the Epic Games Launcher";
++                return null;
++            }
++            // proton path from config_info (same format Steam uses)
++            var proton = ProtonFromConfigInfo(prefix); // SteamSource.LastProtonFolder is Linux-only partial
++            if (proton == null)
++            {
++                // try reading config_info second line directly: egl stores proton fonts path
++                proton = ProtonFromConfigInfo(prefix);
++            }
++            if (proton == null || !Directory.Exists(proton))
++            {
++                why = "Epic Games Launcher names no Proton for it: start it once from the Epic Games Launcher";
++                return null;
++            }
++            // determine wine/proton bin
++            var bin = Path.Combine(proton, "proton");
++            bool isProton = File.Exists(bin);
++            if (!isProton)
++            {
++                // sometimes wine binary
++                var wine = Path.Combine(proton, "bin", "wine");
++                if (File.Exists(wine)) { bin = wine; isProton = false; }
++                else { why = $"Epic Games Launcher Proton in {proton} wasn't found"; return null; }
++            }
++            string? cacheHome = flatpak ? Path.Combine(home, ".var", "app", "com.epicgames.launcher", "cache") : null;
++            // EGL runs proton via its own runtime/umu-like setup; mark as proton. Umu not assumed.
++            return new LauncherPrefix("Epic Games Launcher", Path.TrimEndingDirectorySeparator(prefix), isProton ? proton : bin, isProton, cacheHome, Umu: false);
++        }
++
++        // not found in EGL compatdata; maybe Heroic owns it or it was never run
++        why = "Epic Games Launcher doesn't have a Proton prefix for it yet: start it once from the Epic Games Launcher";
++        return null;
++    }
++
++    static string? ProtonFromConfigInfo(string data)
++    {
++        try
++        {
++            var cfg = Path.Combine(data, "config_info");
++            if (!File.Exists(cfg)) return null;
++            var lines = File.ReadAllLines(cfg);
++            // line 2 (index 1) is usually fonts path inside proton, line 4 (index 3) sometimes proton root
++            foreach (var idx in new[] { 3, 1, 2 })
++            {
++                if (idx >= lines.Length) continue;
++                var p = lines[idx].Trim();
++                if (string.IsNullOrEmpty(p)) continue;
++                // walk up until we find a proton script
++                var dir = p;
++                for (var i = 0; i < 8 && dir.Length > 1; i++)
++                {
++                    if (File.Exists(Path.Combine(dir, "proton"))) return dir;
++                    var parent = Path.GetDirectoryName(dir);
++                    if (parent == null || parent == dir) break;
++                    dir = parent;
++                }
++            }
++        }
++        catch { }
++        return null;
++    }
++
++    /// <summary>EGL data roots to search: local then flatpak, each with whether it is flatpak.</summary>
++    static IEnumerable<(string DataRoot, bool Flatpak)> EglDataRoots(string home)
++    {
++        yield return (Path.Combine(home, ".local", "share", "com.epicgames.eglv2"), false);
++        yield return (Path.Combine(home, ".var", "app", "com.epicgames.launcher", "data", "com.epicgames.eglv2"), true);
++    }
+ }
+diff --git a/src/SCSKiller.Core/Games/StoreLaunch.cs b/src/SCSKiller.Core/Games/StoreLaunch.cs
+index 8ce16e7..b299f71 100644
+--- a/src/SCSKiller.Core/Games/StoreLaunch.cs
++++ b/src/SCSKiller.Core/Games/StoreLaunch.cs
+@@ -42,6 +42,11 @@ public static class StoreLaunch
+             return new ProcessStartInfo("xdg-open", [$"heroic://launch?appName={Uri.EscapeDataString(id)}&runner={HeroicSource.RunnerName(runner)}"]);
+         if (OperatingSystem.IsLinux() && LutrisSource.Is(g.Id)) return new ProcessStartInfo("xdg-open", [$"lutris:rungameid/{id}"]);
+         if (OperatingSystem.IsLinux() && FaugusSource.Is(g.Id)) return FaugusSource.Launch(g);
++        if (OperatingSystem.IsLinux() && Prefix(g) == "epic")
++        {
++            var epic = EpicUri(id, epicManifests ?? (OperatingSystem.IsWindows() ? EpicSource.DefaultManifestsDir : ""), epicLauncher, epicLauncher == null && epicManifests == null ? EpicSource.DefaultLauncherDirs() : null);
++            return epic != null ? new ProcessStartInfo("xdg-open", [epic]) : null;
++        }
+         if (!OperatingSystem.IsWindows() && Prefix(g) == "steam") return SteamSource.AppId(g.Id) is { } steam ? new ProcessStartInfo("xdg-open", [$"steam://rungameid/{steam}"]) : null;
+         var uri = Prefix(g) switch
+         {
+@@ -65,17 +70,18 @@ public static class StoreLaunch
+     static string Prefix(Game g) => g.Id[..Math.Max(0, g.Id.IndexOf(':'))];
+ 
+     /// <summary>The launcher's triple from its install list or the game's classic manifest: &lt;CatalogNamespace&gt;:&lt;CatalogItemId&gt;:&lt;AppName&gt;.</summary>
+-    static string? EpicUri(string appName, string manifests, string? launcher)
++    static string? EpicUri(string appName, string manifests, string? launcher, IEnumerable<string>? launcherDirs = null)
+     {
+         static string Uri3(string ns, string catalog, string app) =>
+             $"com.epicgames.launcher://apps/{Uri.EscapeDataString(ns)}%3A{Uri.EscapeDataString(catalog)}%3A{Uri.EscapeDataString(app)}?action=launch&silent=true";
+-        try
+-        {
+-            if (EpicSource.Installs(launcher).FirstOrDefault(i => i.App == appName && i.Namespace != "" && i.ItemId != "") is { } install)
+-                return Uri3(install.Namespace, install.ItemId, appName);
+-        }
+-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+-        if (!Directory.Exists(manifests)) return null;
++        foreach (var ld in launcherDirs ?? (launcher != null ? [launcher] : []))
++            try
++            {
++                if (EpicSource.Installs(ld).FirstOrDefault(i => i.App == appName && i.Namespace != "" && i.ItemId != "") is { } install)
++                    return Uri3(install.Namespace, install.ItemId, appName);
++            }
++            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
++        if (string.IsNullOrEmpty(manifests) || !Directory.Exists(manifests)) return null;
+         foreach (var item in Directory.EnumerateFiles(manifests, "*.item"))
+         {
+             try
+diff --git a/src/SCSKiller.Core/Games/WinePrefix.cs b/src/SCSKiller.Core/Games/WinePrefix.cs
+index aab01af..c0aad2e 100644
+--- a/src/SCSKiller.Core/Games/WinePrefix.cs
++++ b/src/SCSKiller.Core/Games/WinePrefix.cs
+@@ -127,14 +127,28 @@ static class WineReg
+ public sealed record LauncherPrefix(string Launcher, string Prefix, string Bin, bool Proton, string? CacheHome, IReadOnlyList<(string Name, string Value)>? Env = null,
+     bool Umu = true, string? Args = null)
+ {
+-    /// <summary>A game Heroic, Lutris or Faugus lists, or one added by hand: Linux's alone, where epic: and gog: ids are Heroic's.</summary>
+-    public static bool Is(Game g) => OperatingSystem.IsLinux() && (g.Store == Store.Manual || HeroicSource.RunnerOf(g.Id) != null || LutrisSource.Is(g.Id) || FaugusSource.Is(g.Id));
++    /// <summary>A game Heroic, Lutris, Faugus or the Linux Epic Games Launcher (EGL) runs, or one added by hand.</summary>
++    public static bool Is(Game g) => OperatingSystem.IsLinux() && (g.Store == Store.Manual || HeroicSource.RunnerOf(g.Id) != null || LutrisSource.Is(g.Id) || FaugusSource.Is(g.Id) || EpicSource.Is(g));
+ 
+     /// <summary>The prefix the game's launcher runs it in, read now; null with the reason when it can't be told.</summary>
+     public static LauncherPrefix? Of(Game g, out string? why)
+     {
+-        if (Is(g)) return g.Store == Store.Manual ? Added(g, out why) : HeroicSource.RunnerOf(g.Id) != null ? HeroicSource.PrefixOf(g, out why)
+-            : FaugusSource.Is(g.Id) ? FaugusSource.PrefixOf(g, out why) : LutrisSource.PrefixOf(g, out why);
++        if (Is(g))
++        {
++            if (g.Store == Store.Manual) return Added(g, out why);
++            if (HeroicSource.RunnerOf(g.Id) != null)
++            {
++                var heroic = HeroicSource.PrefixOf(g, out why);
++                if (heroic != null || g.Id.StartsWith("epic:", StringComparison.Ordinal) == false) return heroic;
++                // Native Epic Games Launcher (EGL) installs use compatdata but aren't in Heroic.
++                var egl = EpicSource.PrefixOf(g, out var eglWhy);
++                if (egl != null) { why = null; return egl; }
++                if (eglWhy != null) why = eglWhy;
++                return null;
++            }
++            return FaugusSource.Is(g.Id) ? FaugusSource.PrefixOf(g, out why) : LutrisSource.PrefixOf(g, out why);
++        }
++        if (OperatingSystem.IsLinux() && g.Store == Store.Epic) return EpicSource.PrefixOf(g, out why);
+         why = "it isn't a game of Heroic, Lutris or Faugus";
+         return null;
+     }
+diff --git a/src/SCSKiller.Core/Unreal/UnrealReader.cs b/src/SCSKiller.Core/Unreal/UnrealReader.cs
+index e43bc49..685f404 100644
+--- a/src/SCSKiller.Core/Unreal/UnrealReader.cs
++++ b/src/SCSKiller.Core/Unreal/UnrealReader.cs
+@@ -75,10 +75,18 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
+             using (var check = new KeyCheck(paks, s.Encrypted, eg)) key = keys.Get(game, check.Opens, out keyNote);
+             if (key.Count > 0) s = Survey(paks, eg, project, key);
+         }
+-        if (newer == null && s.Registry > 24) newer = PastNewest; // FAssetRegistryVersion past 5.8's (24)
++        var future = false;
++        if (newer == null && s.Registry > 24) { newer = PastNewest; future = true; } // FAssetRegistryVersion past 5.8's (24); UE6 keeps UE5 shader format
+         if (newer == null && fork == null && upTo > baseGame) baseGame = Refine(baseGame, upTo, s.Registry, s.LibraryToc, paks, key, game.ExePath, ref guessed);
+         else if (newer == null && fork == null && baseGame == EGame.GAME_UE5_5 && HasVerseCells(paks, key)) baseGame = EGame.GAME_UE5_6;
+         if (newer == null && fork == null && RegistryEngine(s.Registry) is { } r && r != baseGame) guessed = true; // the registry names another version
++        // UE6 currently uses the UE5 renderer/shader format; try the newest supported UE5 reader instead of refusing.
++        if (future)
++        {
++            baseGame = Newest;
++            guessed = true;
++            newer = null;
++        }
+         ReleaseMemory();
+         var encrypted = newer == null && key.Count == 0 && s.Libraries.Count == 0 && s.Encrypted.Count > 0;
+         var keyMissing = newer == null && !encrypted && key.Count == 0 && s.Locked;
+@@ -89,7 +97,7 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
+             : platforms.Count == 0 ? "no shaders found (no shader library, no readable global shader cache)"
+             : !platforms.Any(p => p.StartsWith("PCD3D_")) ? $"no D3D shaders ({string.Join(", ", platforms)})"
+             : null;
+-        var version = newer ?? VersionOf(baseGame);
++        var version = newer ?? (future ? "UE6 (UE5 shader format)" : VersionOf(baseGame));
+         var menu = UnrealRhi.LaunchMenu(game);
+         var (userDir, launch) = (UnrealRhi.UserDir(game, project), UnrealRhi.LaunchOptions(game));
+         var (api, why) = UnrealRhi.Resolve(version.StartsWith('4') ? 4 : 5, platforms, s.Configs, project, userDir, launch, out var apiGuessed, menu.Entries, menu.Default, fork?.ToString(),
+@@ -101,11 +109,13 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
+         var gdk = UnrealRhi.IsWinGdk(game.ExePath);
+         var amConfigs = UnrealRhi.WithLoose(s.Configs, Root(paks), project, gdk);
+         var amLaunch = menu.Default is { } entry ? $"{launch} {entry}" : launch;
++        var note = !encrypted && s.Encrypted.Count > 0 ? ScsKiller.ArchivesOpenNote(closed - s.Encrypted.Count, closed) : null;   // a rule may name the game (RuleMatch.Games), any build
++        if (future) note = (note == null ? "" : note + " ") + "UE6 build detected; using UE5 shader reader (UE6 uses UE5 renderer/shader format).";
+         return new EngineInfo("Unreal", version, fork?.ToString(), api, encrypted, unsupported, rtOff || UnrealRhi.RtPipelinesOff(s.Configs, project), rtOff,
+             UnrealRhi.AftermathShaderDebug(amConfigs, project, amLaunch, userDir, gdk), guessed, apiGuessed,
+             MaxAnisotropy: UnrealRhi.MaxAnisotropy(version.StartsWith('4') ? 4 : 5, s.Configs, project, userDir, launch),
+             AftermathOff: UnrealRhi.AftermathOff(amConfigs, project, amLaunch, userDir, gdk), KeyMissing: keyMissing, KeyOptional: keyOptional, Game: game.Id, FeatureLevel: level,
+-            Note: !encrypted && s.Encrypted.Count > 0 ? ScsKiller.ArchivesOpenNote(closed - s.Encrypted.Count, closed) : null);   // a rule may name the game (RuleMatch.Games), any build
++            Note: note);
+     }
+ 
+     /// <summary>The engine loads Aftermath from Engine\Binaries\ThirdParty\NVIDIA\NVaftermath (some games in a version folder below it).</summary>

@@ -2,8 +2,8 @@ using System.Text.Json;
 
 namespace SCSKiller.Core.Games;
 
-/// <summary>Installed Epic games from the launcher's %LOCALAPPDATA%\com.epicgames.eglv2\installations.jsonl, then from the
-/// classic launcher's %ProgramData%\Epic\EpicGamesLauncher\Data\Manifests\*.item.</summary>
+/// <summary>Installed Epic games from the launcher's %LOCALAPPDATA%\com.epicgames.eglv2\installations.jsonl (Windows local, Linux local,
+/// and the Linux Flatpak launcher), then from the classic Windows launcher's %ProgramData%\Epic\EpicGamesLauncher\Data\Manifests\*.item.</summary>
 public sealed class EpicSource(string? manifestsDir = null, string? launcherDir = null) : IGameSource, ILeavesOut
 {
     public Store Store => Store.Epic;
@@ -13,18 +13,37 @@ public sealed class EpicSource(string? manifestsDir = null, string? launcherDir 
     public static string DefaultManifestsDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
         "Epic", "EpicGamesLauncher", "Data", "Manifests");
 
+    // On Linux LocalApplicationData is XDG_DATA_HOME (~/.local/share), which matches the native eglv2 location.
     public static string DefaultLauncherDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "com.epicgames.eglv2");
+
+    /// <summary>The eglv2 data folders to read: the one given, else the platform defaults (native + Flatpak on Linux).</summary>
+    public static IReadOnlyList<string> DefaultLauncherDirs()
+    {
+        if (OperatingSystem.IsWindows()) return [DefaultLauncherDir];
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return
+        [
+            Path.Combine(home, ".local", "share", "com.epicgames.eglv2"),
+            Path.Combine(home, ".var", "app", "com.epicgames.launcher", "data", "com.epicgames.eglv2"),
+        ];
+    }
+
+    IEnumerable<string> LauncherDirs() => launcherDir != null ? [launcherDir] : manifestsDir != null ? [] : DefaultLauncherDirs();
 
     public IReadOnlyList<Game> Discover()
     {
         var games = new List<Game>();
-        var installs = Installs(launcherDir ?? (manifestsDir == null ? DefaultLauncherDir : null));
-        foreach (var i in installs)
-            try { if (i.Complete && !i.NotGame && !LeftOut(i.Dir) && GameFiles.FindExe(i.Dir, i.Exe) is { } exe) games.Add(new Game($"epic:{i.App}", i.Title, Store.Epic, i.Dir, exe, i.Version)); }
-            catch (Exception e) when (e is not OperationCanceledException) { GameFiles.Skip("Epic", $"epic:{i.App}", e); }
-        var current = installs.Where(i => i.Complete).Select(i => i.App).ToHashSet();   // the launcher leaves the classic one's manifests behind
-        var dir = manifestsDir ?? DefaultManifestsDir;
-        if (Directory.Exists(dir))
+        var current = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var ld in LauncherDirs())
+        {
+            var installs = Installs(ld);
+            foreach (var i in installs)
+                try { if (i.Complete && !i.NotGame && !LeftOut(i.Dir) && GameFiles.FindExe(i.Dir, i.Exe) is { } exe) games.Add(new Game($"epic:{i.App}", i.Title, Store.Epic, i.Dir, exe, i.Version)); }
+                catch (Exception e) when (e is not OperationCanceledException) { GameFiles.Skip("Epic", $"epic:{i.App}", e); }
+            foreach (var a in installs.Where(i => i.Complete).Select(i => i.App)) current.Add(a);   // the launcher leaves the classic one's manifests behind
+        }
+        var dir = manifestsDir ?? (OperatingSystem.IsWindows() ? DefaultManifestsDir : null);
+        if (dir != null && Directory.Exists(dir))
             foreach (var item in Directory.EnumerateFiles(dir, "*.item"))
             {
                 try
@@ -114,4 +133,96 @@ public sealed class EpicSource(string? manifestsDir = null, string? launcherDir 
     }
 
     static string? Str(JsonElement e, string k) => e.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    /// <summary>Native Linux Epic Games Launcher (EGL) install, local or Flatpak (not Heroic's Legendary).</summary>
+    public static bool Is(Game g) => OperatingSystem.IsLinux() && g.Store == Store.Epic && HeroicSource.RunnerOf(g.Id) == HeroicSource.Runner.Legendary;
+
+    /// <summary>Where the Linux Epic Games Launcher (local or Flatpak) runs this Epic game, read from its compatdata now.
+    /// Matches by artifact id (game id suffix) in both EGL data roots; prefers a prefix that exists. Null with reason when not found.</summary>
+    public static LauncherPrefix? PrefixOf(Game g, out string? why, string? home = null)
+    {
+        why = null;
+        if (!OperatingSystem.IsLinux() || g.Store != Store.Epic) return null;
+        home ??= Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var app = g.Id.StartsWith("epic:", StringComparison.Ordinal) ? g.Id["epic:".Length..] : g.Id;
+        if (string.IsNullOrEmpty(app)) { why = "Epic game id is missing"; return null; }
+
+        foreach (var (dataRoot, flatpak) in EglDataRoots(home))
+        {
+            var compat = Path.Combine(dataRoot, "compat");
+            var prefix = Path.Combine(compat, "compatdata", app);
+            if (!Directory.Exists(prefix)) continue;
+            // needs a real proton prefix
+            var pfx = Path.Combine(prefix, "pfx");
+            if (!File.Exists(Path.Combine(pfx, "system.reg")) && !Directory.Exists(Path.Combine(pfx, "drive_c")))
+            {
+                why = "its Epic Games Launcher prefix isn't initialized yet: start it once from the Epic Games Launcher";
+                return null;
+            }
+            // proton path from config_info (same format Steam uses)
+            var proton = ProtonFromConfigInfo(prefix); // SteamSource.LastProtonFolder is Linux-only partial
+            if (proton == null)
+            {
+                // try reading config_info second line directly: egl stores proton fonts path
+                proton = ProtonFromConfigInfo(prefix);
+            }
+            if (proton == null || !Directory.Exists(proton))
+            {
+                why = "Epic Games Launcher names no Proton for it: start it once from the Epic Games Launcher";
+                return null;
+            }
+            // determine wine/proton bin
+            var bin = Path.Combine(proton, "proton");
+            bool isProton = File.Exists(bin);
+            if (!isProton)
+            {
+                // sometimes wine binary
+                var wine = Path.Combine(proton, "bin", "wine");
+                if (File.Exists(wine)) { bin = wine; isProton = false; }
+                else { why = $"Epic Games Launcher Proton in {proton} wasn't found"; return null; }
+            }
+            string? cacheHome = flatpak ? Path.Combine(home, ".var", "app", "com.epicgames.launcher", "cache") : null;
+            // EGL runs proton via its own runtime/umu-like setup; mark as proton. Umu not assumed.
+            return new LauncherPrefix("Epic Games Launcher", Path.TrimEndingDirectorySeparator(prefix), isProton ? proton : bin, isProton, cacheHome, Umu: false);
+        }
+
+        // not found in EGL compatdata; maybe Heroic owns it or it was never run
+        why = "Epic Games Launcher doesn't have a Proton prefix for it yet: start it once from the Epic Games Launcher";
+        return null;
+    }
+
+    static string? ProtonFromConfigInfo(string data)
+    {
+        try
+        {
+            var cfg = Path.Combine(data, "config_info");
+            if (!File.Exists(cfg)) return null;
+            var lines = File.ReadAllLines(cfg);
+            // line 2 (index 1) is usually fonts path inside proton, line 4 (index 3) sometimes proton root
+            foreach (var idx in new[] { 3, 1, 2 })
+            {
+                if (idx >= lines.Length) continue;
+                var p = lines[idx].Trim();
+                if (string.IsNullOrEmpty(p)) continue;
+                // walk up until we find a proton script
+                var dir = p;
+                for (var i = 0; i < 8 && dir.Length > 1; i++)
+                {
+                    if (File.Exists(Path.Combine(dir, "proton"))) return dir;
+                    var parent = Path.GetDirectoryName(dir);
+                    if (parent == null || parent == dir) break;
+                    dir = parent;
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    /// <summary>EGL data roots to search: local then flatpak, each with whether it is flatpak.</summary>
+    static IEnumerable<(string DataRoot, bool Flatpak)> EglDataRoots(string home)
+    {
+        yield return (Path.Combine(home, ".local", "share", "com.epicgames.eglv2"), false);
+        yield return (Path.Combine(home, ".var", "app", "com.epicgames.launcher", "data", "com.epicgames.eglv2"), true);
+    }
 }
