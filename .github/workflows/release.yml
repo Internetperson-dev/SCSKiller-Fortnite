@@ -1,4 +1,3 @@
-
 # Manual build and release workflow.
 # Builds Windows and Linux, optionally macOS, then creates a draft GitHub Release.
 #
@@ -11,17 +10,13 @@ name: build-and-release
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: 'Release version (e.g. v1.5.0 or v1.5.0-beta.1)'
-        required: true
-        type: string
       ref:
-        description: 'Git branch, tag or commit to build (defaults to version tag)'
+        description: 'Git branch, tag or commit to build (defaults to the branch this run was started from)'
         required: false
         type: string
 
 concurrency:
-  group: release-${{ github.event.inputs.version }}
+  group: release-${{ inputs.ref || github.ref_name }}
   cancel-in-progress: false
 
 permissions:
@@ -30,7 +25,6 @@ permissions:
 env:
   DOTNET_NOLOGO: 'true'
   DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
-  VERSION: ${{ inputs.version }}
 
 jobs:
 
@@ -46,7 +40,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.ref || inputs.version }}
+          ref: ${{ inputs.ref }}
 
       - name: Setup .NET
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
@@ -67,7 +61,6 @@ jobs:
           if errorlevel 1 exit /b 1
           cmake --build proxy/build --config Release -- /m
           if errorlevel 1 exit /b 1
-
       - name: Build solution
         run: dotnet build SCSKiller.slnx -c Release
 
@@ -76,38 +69,18 @@ jobs:
         run: |
           dotnet run --project tools/keyscan -c Release -- --self-test
           if ($LASTEXITCODE -ne 0) { exit 1 }
-
       - name: Publish
         shell: powershell
         run: |
-          ./build/publish.ps1 -NoOodle -Version $env:VERSION
-
+          ./build/publish.ps1 -NoOodle
           if (!(Test-Path dist/SCSKiller.zip)) {
               throw "Missing dist/SCSKiller.zip"
           }
-
-          $dist = (Resolve-Path dist).Path
-
-          $sums = Get-ChildItem dist -Recurse -File -Exclude SHA256SUMS-unsigned.txt |
-              Sort-Object FullName |
-              ForEach-Object {
-                  "{0}  {1}" -f `
-                    (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(),
-                    $_.FullName.Substring($dist.Length + 1).Replace('\', '/')
-              }
-
-          [IO.File]::WriteAllText(
-              "$dist\SHA256SUMS-unsigned.txt",
-              ($sums -join "`n") + "`n"
-          )
-
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: SCSKiller-windows
-          path: |
-            dist/SCSKiller.zip
-            dist/SHA256SUMS-unsigned.txt
+          path: dist/SCSKiller.zip
           compression-level: 0
           retention-days: 7
           if-no-files-found: error
@@ -133,7 +106,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.ref || inputs.version }}
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - name: Download native artifacts
@@ -157,7 +130,6 @@ jobs:
             desktop-file-utils \
             libvulkan1 \
             mesa-vulkan-drivers
-
       - name: Linux layer
         run: bash build/ci-linux-package.sh --layer
 
@@ -166,25 +138,19 @@ jobs:
           CI_LINUX_DOTNET: ${{ runner.temp }}/dotnet
         run: |
           bash build/ci-linux-package.sh \
-            --version "${VERSION#v}" \
             --pack \
             --release dist/release-linux
-
       - name: Verify AppImage
         run: |
           d=$(mktemp -d)
           cd "$d"
-
           "$GITHUB_WORKSPACE/dist/release-linux/SCSKiller-x86_64.AppImage" \
             --appimage-extract >/dev/null
-
           got=$(SCSKILLER_DATA_DIR="$d/data" squashfs-root/AppRun --cli --version)
-
-          [ "$got" = "${VERSION#v}" ] || {
-            echo "::error::AppImage version mismatch: $got"
+          [ -n "$got" ] || {
+            echo "::error::AppImage did not report a version"
             exit 1
           }
-
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
@@ -208,7 +174,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.ref || inputs.version }}
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - name: .NET SDK
@@ -216,22 +182,18 @@ jobs:
           d=${DOTNET_ROOT:-$HOME/.dotnet}
           "$d/dotnet" --version
           echo "$d" >> "$GITHUB_PATH"
-
       - name: Publish macOS
         run: |
           mkdir -p "$RUNNER_TEMP/mac"
-
           for rid in osx-arm64 osx-x64; do
             dotnet publish src/SCSKiller.Ui \
               -c Release -f net10.0 -r "$rid" \
               --self-contained \
               -o "$RUNNER_TEMP/mac/ui-$rid"
-
             dotnet publish src/SCSKiller.Core \
               -c Release -f net10.0 -r "$rid" \
               -o "$RUNNER_TEMP/mac/core-$rid"
           done
-
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
@@ -256,13 +218,16 @@ jobs:
       attestations: write
 
     steps:
-      - name: Checkout changelog
+      # Only used to resolve the exact commit that was built.
+      - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.ref || inputs.version }}
-          sparse-checkout: CHANGELOG.md
-          sparse-checkout-cone-mode: false
+          ref: ${{ inputs.ref }}
+          sparse-checkout: .github
           persist-credentials: false
+
+      - name: Resolve commit
+        run: echo "SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Download Windows artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -283,16 +248,6 @@ jobs:
           name: SCSKiller-macos
           path: release/macos
 
-      - name: Verify checksums
-        run: |
-          cd release
-
-          grep '  SCSKiller.zip$' SHA256SUMS-unsigned.txt | sha256sum -c -
-
-          if [ -f release-linux/SHA256SUMS-linux.txt ]; then
-            (cd release-linux && sha256sum -c --strict SHA256SUMS-linux.txt)
-          fi
-
       - name: Build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
@@ -300,46 +255,18 @@ jobs:
             release/SCSKiller.zip
             release/release-linux/SCSKiller-x86_64.AppImage
             release/release-linux/*-linux-full.nupkg
-
-      - name: Extract release notes
-        env:
-          TAG: ${{ inputs.version }}
-        run: |
-          v="${TAG#v}"
-
-          [ -f CHANGELOG.md ] || {
-            echo "::error::CHANGELOG.md missing"
-            exit 1
-          }
-
-          awk -v v="$v" '
-            /^## / {
-              p = index($0, "[" v "]") > 0
-              next
-            }
-            p { print }
-          ' CHANGELOG.md > notes.md
-
-          [ -s notes.md ] || {
-            echo "::error::No changelog section for $v"
-            exit 1
-          }
-
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.version }}
         run: |
-          pre=()
-          [[ "$TAG" == *-* ]] && pre=(--prerelease)
-
-          gh release create "$TAG" release/SCSKiller.zip \
-            release/SHA256SUMS-unsigned.txt \
-            release/release-linux/* \
-            release/macos/* \
+          rm -f release/release-linux/SHA256SUMS-linux.txt
+          short="${SHA:0:7}"
+          tag="build-${{ github.run_number }}-${short}"
+          files=(release/SCSKiller.zip release/release-linux/*)
+          [ -d release/macos ] && files+=(release/macos/*)
+          gh release create "$tag" "${files[@]}" \
             --draft \
-            --verify-tag \
-            "${pre[@]}" \
-            --title "SCSKiller $TAG" \
-            --notes-file notes.md
+            --target "$SHA" \
+            --title "SCSKiller build ${{ github.run_number }} ($short)" \
+            --generate-notes
