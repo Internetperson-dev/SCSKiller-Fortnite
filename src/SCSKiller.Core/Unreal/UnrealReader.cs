@@ -99,7 +99,7 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
             : platforms.Count == 0 ? "no shaders found (no shader library, no readable global shader cache)"
             : !platforms.Any(p => p.StartsWith("PCD3D_")) ? $"no D3D shaders ({string.Join(", ", platforms)})"
             : null;
-        var version = newer ?? VersionOf(baseGame); // keep parseable (UE6 uses UE5 shader format; note carries UE6)
+        var version = VersionOf(baseGame); // keep parseable (UE6 uses UE5 shader format; note carries UE6)
         var menu = UnrealRhi.LaunchMenu(game);
         var (userDir, launch) = (UnrealRhi.UserDir(game, project), UnrealRhi.LaunchOptions(game));
         var (api, why) = UnrealRhi.Resolve(version.StartsWith('4') ? 4 : 5, platforms, s.Configs, project, userDir, launch, out var apiGuessed, menu.Entries, menu.Default, fork?.ToString(),
