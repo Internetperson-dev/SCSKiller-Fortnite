@@ -1,0 +1,111 @@
+# Build and package on a clean Windows runner. The C# tests don't run in CI.
+# Manual only: workflow_dispatch.
+name: build
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      DOTNET_NOLOGO: 'true'
+      DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Proxy (CMake, MSVC, Release x64)
+        shell: cmd
+        run: cmake -S proxy -B proxy/build -A x64 && cmake --build proxy/build --config Release -- /m
+
+      - name: Build
+        run: dotnet build SCSKiller.slnx -c Release
+
+      - name: Publish
+        shell: powershell
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || format('0.0.1-internal.{0}', github.run_number) }}
+        run: |
+          ./build/publish.ps1 -NoOodle -Version $env:VERSION
+          $dist = (Resolve-Path dist).Path
+          $sums = Get-ChildItem dist -Recurse -File -Exclude SHA256SUMS-unsigned.txt | Sort-Object FullName | ForEach-Object {
+              "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.FullName.Substring($dist.Length + 1).Replace('\', '/')
+          }
+          [IO.File]::WriteAllText("$dist\SHA256SUMS-unsigned.txt", ($sums -join "`n") + "`n")
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: SCSKiller-windows
+          path: |
+            dist/SCSKiller.zip
+            dist/SHA256SUMS-unsigned.txt
+            dist/SCSKiller/native/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  linux:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      DOTNET_NOLOGO: 'true'
+      DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: SCSKiller-windows
+          path: dist
+
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+        with:
+          dotnet-version: 10.0.403
+
+      - name: Packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends squashfs-tools=1:4.6.1-1build1 desktop-file-utils=0.27-2build1 \
+            libvulkan1 mesa-vulkan-drivers
+          podman --version
+
+      - name: Linux layer (sniper SDK)
+        run: bash build/ci-linux-package.sh --layer
+
+      - name: Linux package
+        env:
+          CI_LINUX_DOTNET: ${{ runner.temp }}/dotnet
+        run: bash build/ci-linux-package.sh --version "${VERSION}" --pack --release dist/release-linux
+
+      - name: AppImage runs
+        run: |
+          d=$(mktemp -d) && cd "$d"
+          "$GITHUB_WORKSPACE/dist/release-linux/SCSKiller-x86_64.AppImage" --appimage-extract >/dev/null
+          got=$(SCSKILLER_DATA_DIR="$d/data" squashfs-root/AppRun --cli --version)
+          echo "SCSKiller --cli --version: $got"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: SCSKiller-linux
+          path: dist/release-linux/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
