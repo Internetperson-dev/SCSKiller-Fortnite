@@ -25,6 +25,8 @@ permissions:
 env:
   DOTNET_NOLOGO: 'true'
   DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  # Automatic build version: vpk needs >= 0.0.1, and every job must agree on it.
+  APP_VERSION: 0.0.1-internal.${{ github.run_number }}
 
 jobs:
 
@@ -72,15 +74,31 @@ jobs:
       - name: Publish
         shell: powershell
         run: |
-          ./build/publish.ps1 -NoOodle
+          ./build/publish.ps1 -NoOodle -Version $env:APP_VERSION
           if (!(Test-Path dist/SCSKiller.zip)) {
               throw "Missing dist/SCSKiller.zip"
           }
+          # Internal integrity list: build/publish-linux.sh verifies the Windows
+          # natives against it. Not attached to the release.
+          $dist = (Resolve-Path dist).Path
+          $sums = Get-ChildItem dist -Recurse -File -Exclude SHA256SUMS-unsigned.txt |
+              Sort-Object FullName |
+              ForEach-Object {
+                  "{0}  {1}" -f `
+                    (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(),
+                    $_.FullName.Substring($dist.Length + 1).Replace('\', '/')
+              }
+          [IO.File]::WriteAllText(
+              "$dist\SHA256SUMS-unsigned.txt",
+              ($sums -join "`n") + "`n"
+          )
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: SCSKiller-windows
-          path: dist/SCSKiller.zip
+          path: |
+            dist/SCSKiller.zip
+            dist/SHA256SUMS-unsigned.txt
           compression-level: 0
           retention-days: 7
           if-no-files-found: error
@@ -115,17 +133,12 @@ jobs:
           name: SCSKiller-native
           path: dist/SCSKiller/native
 
+      # Brings dist/SHA256SUMS-unsigned.txt, which ci-linux-package.sh requires.
       - name: Download Windows artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: SCSKiller-windows
           path: dist
-
-      - name: Unpack Windows publish
-        run: unzip -q dist/SCSKiller.zip -d dist/SCSKiller
-
-      - name: Debug dist
-        run: ls -R dist | head -80
 
       - name: Setup .NET
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
@@ -150,6 +163,7 @@ jobs:
           CI_LINUX_DOTNET: ${{ runner.temp }}/dotnet
         run: |
           bash build/ci-linux-package.sh \
+            --version "$APP_VERSION" \
             --pack \
             --release dist/release-linux
       - name: Verify AppImage
@@ -159,8 +173,8 @@ jobs:
           "$GITHUB_WORKSPACE/dist/release-linux/SCSKiller-x86_64.AppImage" \
             --appimage-extract >/dev/null
           got=$(SCSKILLER_DATA_DIR="$d/data" squashfs-root/AppRun --cli --version)
-          [ -n "$got" ] || {
-            echo "::error::AppImage did not report a version"
+          [ "$got" = "$APP_VERSION" ] || {
+            echo "::error::AppImage version mismatch: $got (expected $APP_VERSION)"
             exit 1
           }
       - name: Upload Linux artifacts
@@ -201,9 +215,11 @@ jobs:
             dotnet publish src/SCSKiller.Ui \
               -c Release -f net10.0 -r "$rid" \
               --self-contained \
+              -p:Version="$APP_VERSION" \
               -o "$RUNNER_TEMP/mac/ui-$rid"
             dotnet publish src/SCSKiller.Core \
               -c Release -f net10.0 -r "$rid" \
+              -p:Version="$APP_VERSION" \
               -o "$RUNNER_TEMP/mac/core-$rid"
           done
       - name: Upload macOS artifacts
@@ -272,6 +288,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          # Checksum files stay internal; they are not release assets.
           rm -f release/release-linux/SHA256SUMS-linux.txt
           short="${SHA:0:7}"
           tag="build-${{ github.run_number }}-${short}"
@@ -280,5 +297,5 @@ jobs:
           gh release create "$tag" "${files[@]}" \
             --draft \
             --target "$SHA" \
-            --title "SCSKiller build ${{ github.run_number }} ($short)" \
+            --title "SCSKiller $APP_VERSION ($short)" \
             --generate-notes
