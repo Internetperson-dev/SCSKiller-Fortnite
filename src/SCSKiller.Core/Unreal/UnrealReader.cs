@@ -77,6 +77,8 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         }
         var future = false;
         if (newer == null && s.Registry > 24) { newer = PastNewest; future = true; } // FAssetRegistryVersion past 5.8's (24); UE6 keeps UE5 shader format
+        // DetectEngine can also mark newer-than-supported (toc > 10 / exe version past 5.8, e.g. UE6); treat as UE5-format fallback.
+        if (newer != null) future = true;
         if (newer == null && fork == null && upTo > baseGame) baseGame = Refine(baseGame, upTo, s.Registry, s.LibraryToc, paks, key, game.ExePath, ref guessed);
         else if (newer == null && fork == null && baseGame == EGame.GAME_UE5_5 && HasVerseCells(paks, key)) baseGame = EGame.GAME_UE5_6;
         if (newer == null && fork == null && RegistryEngine(s.Registry) is { } r && r != baseGame) guessed = true; // the registry names another version
@@ -97,7 +99,7 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
             : platforms.Count == 0 ? "no shaders found (no shader library, no readable global shader cache)"
             : !platforms.Any(p => p.StartsWith("PCD3D_")) ? $"no D3D shaders ({string.Join(", ", platforms)})"
             : null;
-        var version = newer ?? (future ? "UE6 (UE5 shader format)" : VersionOf(baseGame));
+        var version = newer ?? VersionOf(baseGame); // keep parseable (UE6 uses UE5 shader format; note carries UE6)
         var menu = UnrealRhi.LaunchMenu(game);
         var (userDir, launch) = (UnrealRhi.UserDir(game, project), UnrealRhi.LaunchOptions(game));
         var (api, why) = UnrealRhi.Resolve(version.StartsWith('4') ? 4 : 5, platforms, s.Configs, project, userDir, launch, out var apiGuessed, menu.Entries, menu.Default, fork?.ToString(),
