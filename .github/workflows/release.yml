@@ -115,6 +115,289 @@ jobs:
           name: SCSKiller-native
           path: dist/SCSKiller/native
 
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: SCSKiller-windows
+          path: dist
+
+      - name: Unpack Windows publish
+        run: unzip -q dist/SCSKiller.zip -d dist/SCSKiller
+
+      - name: Debug dist
+        run: ls -R dist | head -80
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+        with:
+          dotnet-version: 10.0.403
+
+      - name: Install packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            squashfs-tools \
+            desktop-file-utils \
+            libvulkan1 \
+            mesa-vulkan-drivers
+      - name: Linux layer
+        run: bash build/ci-linux-package.sh --layer
+
+      - name: Linux package
+        env:
+          CI_LINUX_DOTNET: ${{ runner.temp }}/dotnet
+        run: |
+          bash build/ci-linux-package.sh \
+            --pack \
+            --release dist/release-linux
+      - name: Verify AppImage
+        run: |
+          d=$(mktemp -d)
+          cd "$d"
+          "$GITHUB_WORKSPACE/dist/release-linux/SCSKiller-x86_64.AppImage" \
+            --appimage-extract >/dev/null
+          got=$(SCSKILLER_DATA_DIR="$d/data" squashfs-root/AppRun --cli --version)
+          [ -n "$got" ] || {
+            echo "::error::AppImage did not report a version"
+            exit 1
+          }
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: SCSKiller-linux
+          path: dist/release-linux/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  # --------------------------------------------------
+  # Optional macOS build
+  # --------------------------------------------------
+
+  mac:
+    needs: windows
+    if: ${{ vars.SCSK_MAC_RUNNER != '' }}
+    runs-on: ${{ fromJSON(vars.SCSK_MAC_RUNNER) }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: .NET SDK
+        run: |
+          d=${DOTNET_ROOT:-$HOME/.dotnet}
+          "$d/dotnet" --version
+          echo "$d" >> "$GITHUB_PATH"
+      - name: Publish macOS
+        run: |
+          mkdir -p "$RUNNER_TEMP/mac"
+          for rid in osx-arm64 osx-x64; do
+            dotnet publish src/SCSKiller.Ui \
+              -c Release -f net10.0 -r "$rid" \
+              --self-contained \
+              -o "$RUNNER_TEMP/mac/ui-$rid"
+            dotnet publish src/SCSKiller.Core \
+              -c Release -f net10.0 -r "$rid" \
+              -o "$RUNNER_TEMP/mac/core-$rid"
+          done
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: SCSKiller-macos
+          path: ${{ runner.temp }}/mac/
+          retention-days: 7
+          if-no-files-found: error
+
+  # --------------------------------------------------
+  # Create draft GitHub Release
+  # --------------------------------------------------
+
+  release:
+    needs: [windows, linux, mac]
+    if: ${{ !cancelled() && needs.windows.result == 'success' && needs.linux.result == 'success' && (needs.mac.result == 'success' || needs.mac.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      # Only used to resolve the exact commit that was built.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.ref }}
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Resolve commit
+        run: echo "SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: SCSKiller-windows
+          path: release
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: SCSKiller-linux
+          path: release/release-linux
+
+      - name: Download macOS artifacts
+        if: ${{ needs.mac.result == 'success' }}
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: SCSKiller-macos
+          path: release/macos
+
+      - name: Build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            release/SCSKiller.zip
+            release/release-linux/SCSKiller-x86_64.AppImage
+            release/release-linux/*-linux-full.nupkg
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          rm -f release/release-linux/SHA256SUMS-linux.txt
+          short="${SHA:0:7}"
+          tag="build-${{ github.run_number }}-${short}"
+          files=(release/SCSKiller.zip release/release-linux/*)
+          [ -d release/macos ] && files+=(release/macos/*)
+          gh release create "$tag" "${files[@]}" \
+            --draft \
+            --target "$SHA" \
+            --title "SCSKiller build ${{ github.run_number }} ($short)" \
+            --generate-notes# Manual build and release workflow.
+# Builds Windows and Linux, optionally macOS, then creates a draft GitHub Release.
+#
+# No automatic triggers.
+# No signing keys or certificates in CI.
+# Release remains a draft until manually signed and published.
+
+name: build-and-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git branch, tag or commit to build (defaults to the branch this run was started from)'
+        required: false
+        type: string
+
+concurrency:
+  group: release-${{ inputs.ref || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+
+jobs:
+
+  # --------------------------------------------------
+  # Windows native build and packaging
+  # --------------------------------------------------
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: 10.0.x
+
+      - name: NuGet cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~\.nuget\packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Build proxy
+        shell: cmd
+        run: |
+          cmake -S proxy -B proxy/build -A x64
+          if errorlevel 1 exit /b 1
+          cmake --build proxy/build --config Release -- /m
+          if errorlevel 1 exit /b 1
+      - name: Build solution
+        run: dotnet build SCSKiller.slnx -c Release
+
+      - name: Key scan
+        shell: powershell
+        run: |
+          dotnet run --project tools/keyscan -c Release -- --self-test
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Publish
+        shell: powershell
+        run: |
+          ./build/publish.ps1 -NoOodle
+          if (!(Test-Path dist/SCSKiller.zip)) {
+              throw "Missing dist/SCSKiller.zip"
+          }
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: SCSKiller-windows
+          path: dist/SCSKiller.zip
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload native artifacts for Linux
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: SCSKiller-native
+          path: dist/SCSKiller/native/
+          retention-days: 1
+          if-no-files-found: error
+
+  # --------------------------------------------------
+  # Linux packaging
+  # --------------------------------------------------
+
+  linux:
+    needs: windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Download native artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: SCSKiller-native
+          path: dist/SCSKiller/native
+
       - name: Setup .NET
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         env:
