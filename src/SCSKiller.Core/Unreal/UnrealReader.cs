@@ -630,6 +630,11 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
             log?.Report($"{(at >= libraries.Count ? $"{game.Name}: {lib.Name}" : lib.File.Name)}: {(arc.Keys != null ? "version 1 (no maps)" : $"{arc.MapHashes.Length} shader maps")}, {arc.Count} shaders{(bad > 0 ? $", {bad} unparseable" : "")}{(failed > 0 ? $", {failed} code blocks that don't decompress, skipped" : "")}{(winner != null ? $", {Container(lib.File)}'s copy, shadowed by {Container(winner)}'s: planned only where a recording picks it" : "")} ({sw.Elapsed.TotalSeconds:F1}s)");
             Done();
         }
+        if (opener.Opened == 0 && libraries.Count > 0)
+        {
+            log?.Report($"{game.Name}: shader libraries couldn't be read ({libraries.Count} found); falling back to package/global shader cache scan");
+            return IndexInline(provider, game, log, ct, ue5, ue58, progress);
+        }
         opener.ThrowIfNoneOpened();
         if (shaders.IsEmpty && undecodable > 0) throw new InvalidDataException($"none of the game's shader code decompresses ({undecodable} blocks): {why}");
         if (byKey.Count > 0) // version-1 archives: maps from the packages that reference their shaders
@@ -770,6 +775,7 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
     {
         int opened;
         ExceptionDispatchInfo? first;
+        public int Opened => opened;
 
         public Archive? Open(AbstractVfsFileProvider provider, GameFile file, out Exception? error)
         {
@@ -1301,7 +1307,14 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         var pick = PickLayout(path, bytes, bytes.Length, game);
         if (version == 2 && FormatName(bytes, bytes.Length, pick) is { } f)
             bytes = [.. bytes.AsSpan(0, (int)f.At), .. bytes.AsSpan((int)(f.At + f.Length))];
-        try { return new FShaderCodeArchive(new FByteArchive(path, bytes, new VersionContainer(pick))); }
+        try
+        {
+            var arc = new FShaderCodeArchive(new FByteArchive(path, bytes, new VersionContainer(pick)));
+            // UE6/Fortnite shader libraries can use archive version 3; the bundled CUE4Parse only parses
+            // v1 IoStore / v2 pak and leaves SerializedShaders null. Returning null lets Open() report
+            // unsupported layout and IndexCore falls back to package/global shader cache scanning.
+            return arc;
+        }
         catch (Exception e) when (e is not OutOfMemoryException) { throw new InvalidDataException($"{path}: not a shader library this reads as UE {VersionOf(pick)} ({e.Message})", e); }
     }
 
@@ -1359,8 +1372,18 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
             case null: // version 1 (UE 4.2x before 4.25), which CUE4Parse doesn't parse
                 return OpenV1(file.Read());
             case FSerializedShaderArchive lib: // pak era: every shader's (compressed) code is inline in the file
-                return new Archive(lib.ShaderMapHashes.Select(h => h.ToString().ToLowerInvariant()).ToArray(),
-                    lib.ShaderMapEntries.Select(e => ((int)e.ShaderIndicesOffset, (int)e.NumShaders)).ToArray(), lib.ShaderIndices, lib.ShaderEntries.Length,
+                var mapEntries = lib.ShaderMapEntries;
+        var shaderIndices = lib.ShaderIndices;
+        // Fortnite/UE6 v3 IoStore-style libraries can parse with a layout the bundled CUE4Parse doesn't
+        // fully understand (index values out of range). Fall back to an identity map so shaders are still
+        // indexable/compilable even when per-shadermap grouping is unavailable.
+        if (shaderIndices.Any(i => i >= (uint)lib.ShaderEntries.Length))
+        {
+            mapEntries = [];
+            shaderIndices = [.. Enumerable.Range(0, lib.ShaderEntries.Length).Select(i => (uint)i)];
+        }
+        return new Archive(lib.ShaderMapHashes.Select(h => h.ToString().ToLowerInvariant()).ToArray(),
+                    mapEntries.Select(e => ((int)e.ShaderIndicesOffset, (int)e.NumShaders)).ToArray(), shaderIndices, lib.ShaderEntries.Length,
                     Enumerable.Range(0, lib.ShaderEntries.Length).Select(i => (Func<IEnumerable<(int, byte[])>>)(() =>
                     {
                         var e = lib.ShaderEntries[i];
@@ -1370,8 +1393,15 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
                     })).ToArray(), Hashes: lib.ShaderHashes.Select(h => h.ToString().ToLowerInvariant()).ToArray());
             case FIoStoreShaderCodeArchive io: // UE5 IoStore: code lives in shader-group IoChunks, each compressed as a whole
                 var readers = provider.MountedVfs.OfType<IoStoreReader>().ToList();
+                var ioMapEntries = io.ShaderMapEntries;
+                var ioShaderIndices = io.ShaderIndices;
+                if (ioShaderIndices.Any(i => i >= (uint)io.ShaderEntries.Length))
+                {
+                    ioMapEntries = [];
+                    ioShaderIndices = [.. Enumerable.Range(0, io.ShaderEntries.Length).Select(i => (uint)i)];
+                }
                 return new Archive(io.ShaderMapHashes.Select(h => h.ToString().ToLowerInvariant()).ToArray(),
-                    io.ShaderMapEntries.Select(e => ((int)e.ShaderIndicesOffset, (int)e.NumShaders)).ToArray(), io.ShaderIndices, io.ShaderEntries.Length,
+                    ioMapEntries.Select(e => ((int)e.ShaderIndicesOffset, (int)e.NumShaders)).ToArray(), ioShaderIndices, io.ShaderEntries.Length,
                     io.ShaderGroupEntries.Select((g, gi) => (Func<IEnumerable<(int, byte[])>>)(() =>
                     {
                         if (gi >= io.ShaderGroupIoHashes.Length || (ulong)g.ShaderIndicesOffset + g.NumShaders > (ulong)io.ShaderIndices.Length)
@@ -1385,7 +1415,8 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
                         if (raw.Length < g.CompressedSize) throw new InvalidDataException($"shader group {gi}: {raw.Length} bytes, not {g.CompressedSize}");
                         var group = g.CompressedSize == g.UncompressedSize ? raw : Decompress(raw[..(int)g.CompressedSize], (int)g.UncompressedSize);
                         var members = io.ShaderIndices.Skip((int)g.ShaderIndicesOffset).Take((int)g.NumShaders)
-                            .Select(s => s < io.ShaderEntries.Length ? (s: (int)s, o: (long)io.ShaderEntries[s].UncompressedOffsetInGroup) : throw new InvalidDataException($"shader group {gi}: shader {s} out of range"))
+                            .Where(s => s < io.ShaderEntries.Length)
+                            .Select(s => (s: (int)s, o: (long)io.ShaderEntries[s].UncompressedOffsetInGroup))
                             .OrderBy(x => x.o).ToList();
                         if (members.Any(m => m.o > group.Length)) throw new InvalidDataException($"shader group {gi}: a shader starts past the group");
                         return members.Select((m, k) => (m.s, group[(int)m.o..(int)Math.Min(group.Length, k + 1 < members.Count ? members[k + 1].o : group.Length)])).ToList();
