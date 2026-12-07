@@ -75,20 +75,10 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
             using (var check = new KeyCheck(paks, s.Encrypted, eg)) key = keys.Get(game, check.Opens, out keyNote);
             if (key.Count > 0) s = Survey(paks, eg, project, key);
         }
-        var future = false;
-        if (newer == null && s.Registry > 24) { newer = PastNewest; future = true; } // FAssetRegistryVersion past 5.8's (24); UE6 keeps UE5 shader format
-        // DetectEngine can also mark newer-than-supported (toc > 10 / exe version past 5.8, e.g. UE6); treat as UE5-format fallback.
-        if (newer != null) future = true;
+        if (newer == null && s.Registry > 25) newer = PastNewest; // FAssetRegistryVersion past 6.0's (25)
         if (newer == null && fork == null && upTo > baseGame) baseGame = Refine(baseGame, upTo, s.Registry, s.LibraryToc, paks, key, game.ExePath, ref guessed);
         else if (newer == null && fork == null && baseGame == EGame.GAME_UE5_5 && HasVerseCells(paks, key)) baseGame = EGame.GAME_UE5_6;
         if (newer == null && fork == null && RegistryEngine(s.Registry) is { } r && r != baseGame) guessed = true; // the registry names another version
-        // UE6 currently uses the UE5 renderer/shader format; try the newest supported UE5 reader instead of refusing.
-        if (future)
-        {
-            baseGame = Newest;
-            guessed = true;
-            newer = null;
-        }
         ReleaseMemory();
         var encrypted = newer == null && key.Count == 0 && s.Libraries.Count == 0 && s.Encrypted.Count > 0;
         var keyMissing = newer == null && !encrypted && key.Count == 0 && s.Locked;
@@ -112,7 +102,6 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         var amConfigs = UnrealRhi.WithLoose(s.Configs, Root(paks), project, gdk);
         var amLaunch = menu.Default is { } entry ? $"{launch} {entry}" : launch;
         var note = !encrypted && s.Encrypted.Count > 0 ? ScsKiller.ArchivesOpenNote(closed - s.Encrypted.Count, closed) : null;   // a rule may name the game (RuleMatch.Games), any build
-        if (future) note = (note == null ? "" : note + " ") + "UE6 build detected; using UE5 shader reader (UE6 uses UE5 renderer/shader format).";
         return new EngineInfo("Unreal", version, fork?.ToString(), api, encrypted, unsupported, rtOff || UnrealRhi.RtPipelinesOff(s.Configs, project), rtOff,
             UnrealRhi.AftermathShaderDebug(amConfigs, project, amLaunch, userDir, gdk), guessed, apiGuessed,
             MaxAnisotropy: UnrealRhi.MaxAnisotropy(version.StartsWith('4') ? 4 : 5, s.Configs, project, userDir, launch),
@@ -1740,7 +1729,7 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         : Enum.Parse<EGame>(e.Fork ?? $"GAME_UE{e.Version.Replace('.', '_')}");
 
     /// <summary>The newest Unreal version whose formats this reader knows: a game on a later one isn't supported yet.</summary>
-    internal const EGame Newest = EGame.GAME_UE5_8;
+    internal const EGame Newest = EGame.GAME_UE6_0;
 
     static readonly Version NewestVersion = Version.Parse(VersionOf(Newest));
 
@@ -1756,7 +1745,7 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         var exePath = game.ExePath;
         (upTo, fromContainers, guessed, newer) = (0, false, false, null);
         var toc = GameFiles.EnumerateFiles(paks, "*.utoc").Select(TocVersion).DefaultIfEmpty(0).Max();
-        if (toc > 10) { (fromContainers, newer) = (true, PastNewest); return Newest; }
+        if (toc > 12) { (fromContainers, newer) = (true, PastNewest); return Newest; }
         // a studio branch may keep the UE4 name it started with after moving to UE5: the containers or packages tell then
         if (File.Exists(exePath) && GameFiles.DetectAntiCheat(game) == AntiCheat.None && BuildStringOf(game) is (var major, var minor)
             && !(major == 4 && (toc >= 4 || PackagesAreUe5(paks))))
@@ -1764,10 +1753,11 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         fromContainers = true;
         // EIoStoreTocVersion (IoStore.h, Latest at each release tag): 2 = 4.26, 3 = 4.27 (High on Life), 5 = 5.0-5.3 (the UE5
         // default: 5.1), 6 = 5.4 (REANIMAL, Darwin's Paradox: their shaders use 5.4's root constants), 8 = 5.5-5.8 (Refine
-        // tells which), 9 (AddedSourceHashes) and 10 (ContainerEncryptionMethod) = after 5.8 (Fortnite: 10, planned as 5.8)
-        upTo = toc switch { 4 or 5 => EGame.GAME_UE5_3, 7 or 8 => Newest, _ => 0 };
+        // tells which), 9 (AddedSourceHashes) and 10 (ContainerEncryptionMethod) = after 5.8 (Fortnite's 5.8 builds: 10),
+        // 11 (TocPatchFlags) and 12 (EncryptedTocSections) = 6.0 (Fortnite's 6.0 builds: 11)
+        upTo = toc switch { 4 or 5 => EGame.GAME_UE5_3, 7 or 8 => EGame.GAME_UE5_8, _ => 0 };
         if (toc > 0)
-            return toc switch { <= 2 => EGame.GAME_UE4_26, 3 => EGame.GAME_UE4_27, <= 5 => EGame.GAME_UE5_1, 6 => EGame.GAME_UE5_4, <= 8 => EGame.GAME_UE5_5, _ => Newest };
+            return toc switch { <= 2 => EGame.GAME_UE4_26, 3 => EGame.GAME_UE4_27, <= 5 => EGame.GAME_UE5_1, 6 => EGame.GAME_UE5_4, <= 8 => EGame.GAME_UE5_5, <= 10 => EGame.GAME_UE5_8, _ => EGame.GAME_UE6_0 };
         var pak = GameFiles.EnumerateFiles(paks, "*.pak").Select(PakVersion).DefaultIfEmpty(0).Max();
         if (pak is > 0 and < 11) // EPakFileVersion: 7 = 4.21, 8 = 4.22-4.24, 9 = 4.25, 10 = 4.26; 11 = 4.26.2 to 5.x: the PE version below
             return pak switch { <= 7 => EGame.GAME_UE4_21, 8 => EGame.GAME_UE4_24, 9 => EGame.GAME_UE4_25, _ => EGame.GAME_UE4_26 };
@@ -1817,8 +1807,8 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
     }
 
     /// <summary>The release an asset registry format version is the latest of; null before 5.6. FAssetRegistryVersion's latest:
-    /// 17 in 5.2 to 5.5, 21 in 5.6 (18 to 20 between), 22 in 5.7, 24 in 5.8.</summary>
-    static EGame? RegistryEngine(int? registry) => registry switch { >= 18 and <= 21 => EGame.GAME_UE5_6, 22 => EGame.GAME_UE5_7, 23 or 24 => EGame.GAME_UE5_8, _ => null };
+    /// 17 in 5.2 to 5.5, 21 in 5.6 (18 to 20 between), 22 in 5.7, 24 in 5.8, 25 (MarshalledTextAsBlob) in 6.0.</summary>
+    static EGame? RegistryEngine(int? registry) => registry switch { >= 18 and <= 21 => EGame.GAME_UE5_6, 22 => EGame.GAME_UE5_7, 23 or 24 => EGame.GAME_UE5_8, 25 => EGame.GAME_UE6_0, _ => null };
 
     /// <summary>Whether the first package in the smallest pak that has one is a UE5 package: FPackageFileSummary starts with
     /// the tag 0x9E2A83C1, then LegacyFileVersion, -7 in UE4 and -8 or lower in UE5. False when no unencrypted package is found.</summary>
