@@ -1310,12 +1310,63 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         try
         {
             var arc = new FShaderCodeArchive(new FByteArchive(path, bytes, new VersionContainer(pick)));
-            // UE6/Fortnite shader libraries can use archive version 3; the bundled CUE4Parse only parses
-            // v1 IoStore / v2 pak and leaves SerializedShaders null. Returning null lets Open() report
-            // unsupported layout and IndexCore falls back to package/global shader cache scanning.
+            // UE6/Fortnite shader libraries can use archive version 3 with IoStore-style layout, but the
+            // bundled CUE4Parse only parses v1 IoStore / v2 pak and leaves SerializedShaders null.
+            // Parse v3 IoStore locally (observed Fortnite layout: 20-byte group entries + trailing flag).
+            if (arc.SerializedShaders == null && version >= 3 && game >= EGame.GAME_UE5_0 && TryReadIoStoreV3(path, bytes, pick, out var io))
+                return io;
             return arc;
         }
         catch (Exception e) when (e is not OutOfMemoryException) { throw new InvalidDataException($"{path}: not a shader library this reads as UE {VersionOf(pick)} ({e.Message})", e); }
+    }
+
+    /// <summary>Reads an IoStore shader library whose on-disk version is 3+ (Fortnite/UE6). CUE4Parse's bundled
+    /// reader rejects it; observed layout matches IoStore v1 but with 20-byte group entries and a trailing uint32.
+    /// We normalize to v1 IoStore layout (16-byte group entries, no trailing uint) and let CUE4Parse parse it.</summary>
+    static bool TryReadIoStoreV3(string path, byte[] bytes, EGame pick, out FShaderCodeArchive arc)
+    {
+        arc = null!;
+        try
+        {
+            if (bytes.Length < 8 || BitConverter.ToUInt32(bytes, 0) < 3) return false;
+            int p = 4;
+            uint ReadU() { var v = BitConverter.ToUInt32(bytes, p); p += 4; return v; }
+            int hashWidth = pick >= EGame.GAME_UE5_8 ? 8 : 20;
+            var mapHashCount = ReadU(); p += checked((int)mapHashCount * hashWidth);
+            var shaderHashCount = ReadU(); p += checked((int)shaderHashCount * hashWidth);
+            var groupIoHashCount = ReadU(); p += checked((int)groupIoHashCount * 12);
+            var mapEntryCount = ReadU(); p += checked((int)mapEntryCount * 8);
+            var shaderEntryCount = ReadU(); p += checked((int)shaderEntryCount * 8);
+            var groupEntryCount = ReadU();
+            var groupStart = p;
+            var groupBytes20 = checked((int)groupEntryCount * 20);
+            var afterGroups = groupStart + groupBytes20;
+            if (afterGroups + 4 > bytes.Length) return false;
+            var indicesCount = BitConverter.ToUInt32(bytes, afterGroups);
+            var indicesStart = afterGroups + 4;
+            var afterIndices = indicesStart + checked((int)indicesCount * 4);
+            if (afterIndices + 4 != bytes.Length) return false; // expect trailing uint32 flag
+
+            // Normalize: version=1, group entries 16 bytes (drop 5th uint), drop trailing uint32.
+            var ms = new MemoryStream(bytes.Length);
+            void W(ReadOnlySpan<byte> s) => ms.Write(s);
+            void WU(uint v) => ms.Write(BitConverter.GetBytes(v));
+            WU(1);
+            W(bytes.AsSpan(4, groupStart - 4 - 4)); // up to (not including) groupEntryCount
+            WU(groupEntryCount);
+            for (int i = 0; i < groupEntryCount; i++)
+            {
+                var o = groupStart + i * 20;
+                W(bytes.AsSpan(o, 16)); // off,num,uncompressed,compressed
+            }
+            W(bytes.AsSpan(afterGroups, 4 + (int)indicesCount * 4)); // indices count + indices
+            var normalized = ms.ToArray();
+            var parsed = new FShaderCodeArchive(new FByteArchive(path, normalized, new VersionContainer(pick)));
+            if (parsed.SerializedShaders == null) return false;
+            arc = parsed;
+            return true;
+        }
+        catch (Exception) { return false; }
     }
 
     /// <summary>The shader compression format a fork writes as an FString between a version-2 library's header and its code
@@ -1360,6 +1411,23 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
             if (!ioStore && i == 3)
                 for (var e = start; e < p; e += 17) code += BitConverter.ToUInt32(b, (int)e + 8);
         }
+        // UE6/Fortnite v3 IoStore layout seen in the wild: group entries are 20 bytes and a trailing uint32
+        // (0/1) follows the indices array. Accept it so layout validation doesn't reject the file.
+        if (ioStore && b.Length >= 4 && BitConverter.ToUInt32(b, 0) >= 3 && p + 4 == b.Length)
+        {
+            long p2 = 4, code2 = 0;
+            int[] sizes2 = [width, width, 12, 8, 8, 20, 4];
+            bool ok = true;
+            for (var i = 0; i < sizes2.Length; i++)
+            {
+                if (p2 + 4 > b.Length) { ok = false; break; }
+                var n = BitConverter.ToInt32(b, (int)p2);
+                var start = p2 + 4;
+                if (n < 0 || (long)n * sizes2[i] > b.Length - start) { ok = false; break; }
+                p2 = start + (long)n * sizes2[i];
+            }
+            if (ok && p2 + 4 == b.Length) return (p2 + 4, p2 + 4 + code2);
+        }
         return (p, p + code);
     }
 
@@ -1395,12 +1463,14 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
                 var readers = provider.MountedVfs.OfType<IoStoreReader>().ToList();
                 var ioMapEntries = io.ShaderMapEntries;
                 var ioShaderIndices = io.ShaderIndices;
+                var ioMapHashes = io.ShaderMapHashes;
                 if (ioShaderIndices.Any(i => i >= (uint)io.ShaderEntries.Length))
                 {
                     ioMapEntries = [];
+                    ioMapHashes = [];
                     ioShaderIndices = [.. Enumerable.Range(0, io.ShaderEntries.Length).Select(i => (uint)i)];
                 }
-                return new Archive(io.ShaderMapHashes.Select(h => h.ToString().ToLowerInvariant()).ToArray(),
+                return new Archive(ioMapHashes.Select(h => h.ToString().ToLowerInvariant()).ToArray(),
                     ioMapEntries.Select(e => ((int)e.ShaderIndicesOffset, (int)e.NumShaders)).ToArray(), ioShaderIndices, io.ShaderEntries.Length,
                     io.ShaderGroupEntries.Select((g, gi) => (Func<IEnumerable<(int, byte[])>>)(() =>
                     {
