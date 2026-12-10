@@ -1817,7 +1817,7 @@ public sealed partial class ScsKiller : IScsKiller
         var allowable = (antiCheat != AntiCheat.None || vac) && RiskUnavailable == null && !Settings.RecordAntiCheatGames && RiskFits(g, engine) && StoreLaunches(g);   // the setting would offer the recorder
         var noRecording = riskOffered ? RiskNoRecording
             : unfinished && !vac ? wegame ? HeldNoRecording : AntiCheatCheckNoRecording
-            : antiCheat != AntiCheat.None && !unfinished ? AntiCheatNoRecording(OfflineEntry(g, antiCheat, engine) != null, allowable)
+            : antiCheat != AntiCheat.None && !unfinished ? (IsFortnite(g) ? null : AntiCheatNoRecording(OfflineEntry(g, antiCheat, engine) != null, allowable))
             : vac ? Vac.PrefixLeftOut(g, LeftOutFolder) ? VacLeftOutNoRecording : AntiCheatNoRecording(allow: allowable) : RecorderCrashes(g) ? CrashesNoRecording : unconfirmed ? ManualNoRecording : slBlocks ? preloadHeld is { } held ? PreloadHeldNoRecording(held, heldByOptions) : StreamlineNoRecording : null;
         // only the recorder is out of reach: the game files' plan stands as for any game, never Unsupported for it
         var noRecordingStatus = riskOffered || noRecording != null && slBlocks && antiCheat == AntiCheat.None && !vac && !unconfirmed && !RecorderCrashes(g) ? GameStatus.NeedsRecording : GameStatus.Unsupported;
@@ -1879,18 +1879,20 @@ public sealed partial class ScsKiller : IScsKiller
             Readiness.NeedsRecording when noRecording != null => (noRecordingStatus, Format.Then(NeedsRecording("needs a recording", noRecording), DbNote(inDb, entitled))),
             Readiness.NeedsRecording when by != null && Collections.Member(by)!.Value.Game.Name is var byName => (GameStatus.NeedsRecording,
                 Format.Then(check.Reason.Replace(Planner.Record, shared ? SharedOn(byName) : RecordOnFirst(byName)), DbNote(inDb, entitled))),
+            Readiness.NeedsRecording when IsFortnite(g) => (GameStatus.Ready, Format.Then("Builds from game files (recording disabled: anti-cheat, no DLL injection)", DbNote(inDb, entitled))),
             Readiness.NeedsRecording => (GameStatus.NeedsRecording, Format.Then(check.Reason, DbNote(inDb, entitled))),
             // a current plan with nothing in it: a compile has nothing to compile, only a recording can add to it
             // middleware pipelines alone keep a game compilable (MiddlewareOnly), never Unsupported
             _ when pending.Recorded == 0 && EmptyPlan(g, rec, engine) => engine == null || !RecordsApi(g, engine) && !Planner.Recorded11(engine, Vendor.Caps)
                     ? (rec.Plan!.Stats.MiddlewareItems > 0 ? GameStatus.NeedsRecording : GameStatus.Unsupported, NoShadersReason)
                 : noRecording != null ? (noRecordingStatus, Format.Then(NeedsRecording("needs a recording", noRecording), NoShadersReason))
+                : IsFortnite(g) ? (GameStatus.Unsupported, NoShadersReason)
                 : (GameStatus.NeedsRecording, Format.Then(NoShadersReason, Planner.Record)),
             // a recording can't help a game the warm doesn't reach
             _ when unreached => (rec.WarmedAt == null ? GameStatus.Ready : GameStatus.Warmed, UnreachedReason),
             _ when aftermathRetry && rec.WarmedAt == null => (GameStatus.Ready, AftermathRetryReason),
             // the plan compiles the rest, but not the game's ray tracing: that needs a recording (compiling stays possible, partial)
-            _ when rt && noRecording == null && rec.WarmedAt == null => (GameStatus.NeedsRecording, RtNote(inDb, entitled)),
+            _ when rt && noRecording == null && rec.WarmedAt == null && !IsFortnite(g) => (GameStatus.NeedsRecording, RtNote(inDb, entitled)),
             _ when rec.WarmedAt == null => (GameStatus.Ready, Format.Then(Format.Then(RtBlocked(rt, noRecording, PartialNote(rec.Plan?.Stats) ?? check.Reason), unseen), keyNote)),
             _ when rec.D3DSCacheDamaged => (GameStatus.Stale, D3DSCacheDamagedReason),
             _ when StaleReason(g, rec, engine, pending, gpuNow, status: true) is { } why => (GameStatus.Stale, why),
