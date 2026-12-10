@@ -106,6 +106,12 @@ sealed partial class ProtonScript
                 steam = "";
                 return ConfigInfoChange(compatData, version, ref steam, umu, sandboxed);
             }
+            // launcher/umu prefixes may store a launcher-specific Steam compat path; don't force a Steam refresh.
+            if (umu && kind == Kind.Steam && had[i].Length > 0 && had[i] != steam)
+            {
+                steam = had[i];
+                return ConfigInfoChange(compatData, version, ref steam, umu, sandboxed);
+            }
             // in the Flatpak the run names the launcher's Steam folder as the game's launch did (Heroic's ~/.var/app/<id>/.steam/steam)
             if (sandboxed && kind == Kind.Steam && had[i] != steam)
             {
@@ -115,6 +121,12 @@ sealed partial class ProtonScript
             if (kind == Kind.Steam && Libc.RealPath(had[i]) is { } real && real == Libc.RealPath(value))
             {
                 steam = had[i];
+                continue;
+            }
+            // For launcher/umu prefixes (Epic/Heroic/Lutris/Faugus) the Steam compat client path and its mtimes can
+            // differ from the Steam folder SCSKiller sees; the prefix is still valid for a warm compile.
+            if (umu && (kind == Kind.Steam || kind == Kind.File && source.StartsWith("getmtimestr(", StringComparison.Ordinal)))
+            {
                 continue;
             }
             return kind == Kind.Setting
@@ -201,6 +213,9 @@ sealed partial class ProtonScript
         ["( ( \"disablenvapi\" not in g_session . compat_config or \"forcenvapi\" in g_session . compat_config ) and g_proton . host_pe_arch != \"aarch64-windows\" )"] =
             s => RuntimeInformation.OSArchitecture == Architecture.X64 ? s.Nvapi() : null,
         ["\"dxvkd3d8\" in g_session . compat_config"] = _ => "False",
+        // GE-Proton: d3d8 uses dxvk's d8vk unless disabled or wined3d is requested
+        ["not use_wined3d and \"nod8vk\" not in g_session . compat_config"] = _ => "True",
+        ["not use_wined3d and not ( \"nod8vk\" in g_session . compat_config )"] = _ => "True",
     };
 
     /// <summary>use_nvapi for a compile's run. Proton Experimental's and GE-Proton's init_session add disablenvapi when

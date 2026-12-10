@@ -5300,6 +5300,9 @@ public sealed partial class ScsKiller : IScsKiller
         if (check.Readiness == Readiness.NeedsRecording && RootSig.RuleFor(engine) != null && PsoCacheInUse(g, engine) is { } stamp
             && !(File.Exists(PsoCacheUnusedPath(g.Id)) && File.ReadAllText(PsoCacheUnusedPath(g.Id)) == stamp))
             check = new(Readiness.Ready, Planner.OwnPipelineCache);
+        // Fortnite: file-based build even with anti-cheat (no recording, no DLL injection)
+        if (IsFortnite(g) && check.Readiness == Readiness.NeedsRecording)
+            check = new(Readiness.Ready, "Builds from game files (recording disabled: anti-cheat, no DLL injection)");
         return check;
     }
 
