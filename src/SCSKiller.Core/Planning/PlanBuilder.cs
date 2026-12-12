@@ -486,7 +486,12 @@ sealed class PlanBuilder
                 (keptSets, samplers) = (kept, samplerSets[kept[0]]);
         }
         samplers ??= RootSig.StaticSamplers(rule, engine);
-        synth = caps.StateIndependentCache;
+        var forceSynth = Environment.GetEnvironmentVariable("SCSKILLER_FORCE_TEMPLATE_SYNTHESIS") == "1"
+            || (caps.Profile == NvidiaLinux.Profile && ScsKiller.IsFortnite(game));
+        synth = caps.StateIndependentCache || forceSynth;
+        if (!caps.StateIndependentCache && synth)
+            log?.Report($"{game.Name}: forcing synthesized D3D12 templates on a state-dependent cache profile ({caps.Profile})"
+                + (ScsKiller.IsFortnite(game) ? " for Fortnite (no-injection/no-template fallback; cache hits may be limited under vkd3d-proton)" : " (SCSKILLER_FORCE_TEMPLATE_SYNTHESIS=1; cache hits may be poor under vkd3d-proton)"));
         dx12 = engine.GraphicsApi.Contains("D3D12");
         plat = !dx12 ? "" : plats.Count > 0 ? plats.MaxBy(p => p.Value).Key // "": no map matches, no PSOs
             : new[] { "PCD3D_SM6", "PCD3D_SM5" }.FirstOrDefault(index.Platforms.Contains) ?? index.Platforms.FirstOrDefault() ?? "";
