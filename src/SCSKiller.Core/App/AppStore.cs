@@ -627,6 +627,9 @@ public sealed class AppStore(string dataDir)
     static bool IsPlainName(string name) =>
         name.Length > 0 && name[0] != EncodedPrefix && name.IndexOfAny(BadNameChars) < 0 && name[^1] is not ('.' or ' ');
 
+    /// <summary>Whether this game has a locally stored Unreal AES key file.</summary>
+    public bool HasAesKey(string gameId) => File.Exists(Path.Combine(GameDir(gameId), "aes.key"));
+
     /// <summary>The id whose <see cref="GameDir"/> is the folder <paramref name="folderName"/>: a plain folder name is its own
     /// (<see cref="GameDir"/> maps it to itself).</summary>
     public static string GameId(string folderName) =>

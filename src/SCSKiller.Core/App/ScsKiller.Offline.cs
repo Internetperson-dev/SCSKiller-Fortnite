@@ -439,6 +439,7 @@ public sealed partial class ScsKiller
     {
         var s = Find(gameId);
         var g = s.Game;
+        throw new InvalidOperationException($"{g.Name}: anti-cheat/DLL injection recorder sessions are disabled in this fork.");
         if (!confirmed) throw new InvalidOperationException($"{g.Name}: a session starts only after you confirm it");
         lock (_updateGate)
         {
@@ -1010,6 +1011,7 @@ public sealed partial class ScsKiller
     {
         var s = Find(gameId);
         var g = s.Game;
+        throw new InvalidOperationException($"{g.Name}: offline recorder session is disabled in this fork (no DLL injection/proxy).");
         if (!confirmed) throw new InvalidOperationException($"{g.Name}: an offline session starts only after you confirm it");
         lock (_updateGate)
         {

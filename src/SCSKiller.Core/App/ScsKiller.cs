@@ -1879,14 +1879,17 @@ public sealed partial class ScsKiller : IScsKiller
             Readiness.NeedsRecording when noRecording != null => (noRecordingStatus, Format.Then(NeedsRecording("needs a recording", noRecording), DbNote(inDb, entitled))),
             Readiness.NeedsRecording when by != null && Collections.Member(by)!.Value.Game.Name is var byName => (GameStatus.NeedsRecording,
                 Format.Then(check.Reason.Replace(Planner.Record, shared ? SharedOn(byName) : RecordOnFirst(byName)), DbNote(inDb, entitled))),
-            Readiness.NeedsRecording when IsFortnite(g) => (GameStatus.Ready, Format.Then("Builds from game files (recording disabled: anti-cheat, no DLL injection)", DbNote(inDb, entitled))),
+            Readiness.NeedsRecording when IsFortnite(g) => (GameStatus.Ready, Format.Then(Store.HasAesKey(g.Id)
+                ? "Builds from game files (recording disabled: anti-cheat, no DLL injection). AES key present (upstream issue #382: key may prevent plan build; if compile fails, clear key and rescan)"
+                : "Builds from game files (recording disabled: anti-cheat, no DLL injection)", DbNote(inDb, entitled))),
             Readiness.NeedsRecording => (GameStatus.NeedsRecording, Format.Then(check.Reason, DbNote(inDb, entitled))),
             // a current plan with nothing in it: a compile has nothing to compile, only a recording can add to it
             // middleware pipelines alone keep a game compilable (MiddlewareOnly), never Unsupported
-            _ when pending.Recorded == 0 && EmptyPlan(g, rec, engine) => engine == null || !RecordsApi(g, engine) && !Planner.Recorded11(engine, Vendor.Caps)
+            _ when pending.Recorded == 0 && EmptyPlan(g, rec, engine) => IsFortnite(g)
+                    ? (GameStatus.Ready, Format.Then("Builds from game files (recording disabled: anti-cheat, no DLL injection)", Store.HasAesKey(g.Id) ? "AES key present (upstream issue #382: key may prevent plan build; if compile fails, clear key and rescan)" : NoShadersReason))
+                : engine == null || !RecordsApi(g, engine) && !Planner.Recorded11(engine, Vendor.Caps)
                     ? (rec.Plan!.Stats.MiddlewareItems > 0 ? GameStatus.NeedsRecording : GameStatus.Unsupported, NoShadersReason)
                 : noRecording != null ? (noRecordingStatus, Format.Then(NeedsRecording("needs a recording", noRecording), NoShadersReason))
-                : IsFortnite(g) ? (GameStatus.Unsupported, NoShadersReason)
                 : (GameStatus.NeedsRecording, Format.Then(NoShadersReason, Planner.Record)),
             // a recording can't help a game the warm doesn't reach
             _ when unreached => (rec.WarmedAt == null ? GameStatus.Ready : GameStatus.Warmed, UnreachedReason),
@@ -5300,9 +5303,11 @@ public sealed partial class ScsKiller : IScsKiller
         if (check.Readiness == Readiness.NeedsRecording && RootSig.RuleFor(engine) != null && PsoCacheInUse(g, engine) is { } stamp
             && !(File.Exists(PsoCacheUnusedPath(g.Id)) && File.ReadAllText(PsoCacheUnusedPath(g.Id)) == stamp))
             check = new(Readiness.Ready, Planner.OwnPipelineCache);
-        // Fortnite: file-based build even with anti-cheat (no recording, no DLL injection)
-        if (IsFortnite(g) && check.Readiness == Readiness.NeedsRecording)
-            check = new(Readiness.Ready, "Builds from game files (recording disabled: anti-cheat, no DLL injection)");
+        // Fortnite: file-based build even with anti-cheat (no recording, no DLL injection).
+        if (IsFortnite(g) && (check.Readiness != Readiness.Ready || Store.HasAesKey(g.Id)))
+            check = new(Readiness.Ready, Store.HasAesKey(g.Id)
+                ? "Builds from game files (recording disabled: anti-cheat, no DLL injection). AES key present (upstream issue #382: key may prevent plan build; if compile fails, clear key and rescan)"
+                : "Builds from game files (recording disabled: anti-cheat, no DLL injection)");
         return check;
     }
 
@@ -7716,10 +7721,8 @@ public sealed partial class ScsKiller : IScsKiller
 
     public void InstallRecorder(string gameId)
     {
-        SetRecorderOverride(gameId, RecorderOverride.On);
         var s = Find(gameId);
-        if (!s.RecorderInstalled || s.RecorderNote != null)   // installed with a note: an update waits or failed
-            throw new InvalidOperationException($"{s.Game.Name}: recorder not {(s.RecorderInstalled ? "updated" : "installed")}: {s.RecorderNote ?? (s.RecorderSkip == SkipAntiCheat ? AntiCheatHeld(s) ? HeldSkipped : AntiCheatOpen(s) ? UnfinishedCause : AntiCheatName(s) : s.RecorderSkip)}");
+        throw new InvalidOperationException($"{s.Game.Name}: recorder/DLL injection is disabled in this fork (no d3d11.dll/d3d12.dll proxy install).");
     }
 
     public bool ClearRecording(string gameId)
@@ -9091,6 +9094,8 @@ public sealed partial class ScsKiller : IScsKiller
     /// <param name="preload">the preloader's name (<see cref="GameState.Preload"/>); null: none, and one placed before goes</param>
     void Install(Game g, GameRecord rec, string name, string? preload)
     {
+
+        throw new InvalidOperationException($"{g.Name}: recorder/DLL injection is disabled in this fork (no proxy DLL install).");
         if (_removedFromAll) throw new RemovedFromAllException();   // also a change that waited for the lock while the removal ran
         if (!RecorderInstallAllowed(Store.DataDir, AppStore.Moved, Environment.GetEnvironmentVariable("SCSKILLER_TEST_RECORDER")))
             throw new InvalidOperationException(MovedDataRefusal);
